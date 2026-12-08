@@ -6,7 +6,6 @@ import time
 from collections import deque
 
 import cv2
-import mediapipe as mp
 import numpy as np
 
 from canvas_app.canvas.engine import CanvasEngine
@@ -14,28 +13,28 @@ from canvas_app.common.camera import Camera
 from canvas_app.common.config import TRACKING, apply_runtime_settings
 from canvas_app.common.packet import FramePacket
 from canvas_app.perception.face import FaceTracker
-from canvas_app.perception.hands import HandTracker
+from canvas_app.perception.gaze import GazeCalibration, GazeMapper
+from canvas_app.perception.hands import HAND_CONNECTIONS, HandTracker
 from canvas_app.perception.speech import SpeechListener
 
 
 PANEL_W, PANEL_H = 640, 480
 WINDOW = 30
 
-HAND_CONNECTIONS = list(mp.solutions.hands.HAND_CONNECTIONS)
-
 TAGS = {
-    ord("1"): "1-right-still",
-    ord("2"): "2-right-fast",
-    ord("3"): "3-left-first-then-right",
-    ord("4"): "4-left-only-then-removed",
+    ord("1"): "1-one-hand-still",
+    ord("2"): "2-one-hand-fast",
+    ord("3"): "3-both-hands",
+    ord("4"): "4-switch-hands",
 }
 
 
-def draw_hand(view: np.ndarray, points: np.ndarray) -> None:
+def draw_hand(view: np.ndarray, points: np.ndarray,
+              color=(255, 255, 255)) -> None:
     px = [(int(p[0] * PANEL_W), int(p[1] * PANEL_H)) for p in points]
 
     for a, b in HAND_CONNECTIONS:
-        cv2.line(view, px[a], px[b], (255, 255, 255), 2)
+        cv2.line(view, px[a], px[b], color, 2)
 
     for p in px:
         cv2.circle(view, p, 3, (0, 200, 255), -1)
@@ -54,8 +53,11 @@ def main() -> None:
 
     tracker = HandTracker()
     face_tracker = FaceTracker()
-    speech = SpeechListener(device=0)
+    speech = SpeechListener()  # default microphone
     canvas_engine = CanvasEngine(PANEL_W, PANEL_H)
+    calibration = GazeCalibration.load_latest()
+    gaze = GazeMapper(calibration) if calibration else None
+    print(f"Gaze calibration: {calibration.user if calibration else 'none (run calibrate_gaze)'}")
 
     tag = "0-untagged"
     latest_speech = "Waiting for speech..."
@@ -73,7 +75,7 @@ def main() -> None:
 
     hand_frames = 0
     face_frames = 0
-    rejected_frames = 0
+    both_frames = 0
     skipped_frames = 0
     prev_index = -1
 
@@ -117,10 +119,14 @@ def main() -> None:
                     )
                     print(f"Speech recognized: {latest_speech}")
 
-                packet.hand = tracker.process(frame, timestamp)
+                packet.hands = tracker.process(frame, timestamp)
+                packet.hand = tracker.primary
                 packet.head_yaw, packet.head_pitch = face_tracker.process(
                     frame, timestamp
                 )
+
+                if gaze is not None:
+                    packet.gaze = gaze.update(face_tracker.raw_yaw, face_tracker.raw_pitch, timestamp)
 
                 t_track = time.perf_counter()
 
@@ -134,21 +140,20 @@ def main() -> None:
                     (255, 120, 0), 2,
                 )
 
-                if packet.hand is not None:
-                    draw_hand(view, packet.hand.landmarks)
+                if packet.hands:
+                    for i, state in enumerate(packet.hands):
+                        # Primary hand white, the other hand orange.
+                        draw_hand(view, state.landmarks,
+                                  (255, 255, 255) if i == 0 else (0, 140, 255))
                     put_text(
                         view,
-                        f"{packet.hand.handedness} hand "
-                        f"score {packet.hand.score:.2f}",
+                        " + ".join(
+                            f"{s.handedness} {s.score:.2f}" for s in packet.hands
+                        ) + f" | cursor: {packet.hand.handedness}",
                         25, (0, 255, 0),
                     )
                 else:
-                    msg = (
-                        "Left hand ignored"
-                        if tracker.rejected_hand
-                        else "Show your RIGHT hand"
-                    )
-                    put_text(view, msg, 25, (0, 0, 255))
+                    put_text(view, "Show a hand", 25, (0, 0, 255))
 
                 if packet.head_yaw is not None:
                     put_text(
@@ -169,6 +174,22 @@ def main() -> None:
 
                 # Actual digital canvas
                 canvas = canvas_engine.render()
+
+                if packet.gaze is not None:
+                    gx, gy = int(packet.gaze[0] * PANEL_W), int(packet.gaze[1] * PANEL_H)
+                    sx, sy = gaze.sigma
+                    cv2.ellipse(canvas, (gx, gy), (max(4, int(sx * PANEL_W)), max(4, int(sy * PANEL_H))),
+                                0, 0, 360, (255, 200, 0), 1)
+                    cv2.circle(canvas, (gx, gy), 6, (255, 255, 0), -1)
+
+                for state in packet.hands[1:]:
+                    # Second hand: small orange marker, no pointing ray.
+                    cv2.circle(
+                        canvas,
+                        (int(state.cursor[0] * PANEL_W),
+                         int(state.cursor[1] * PANEL_H)),
+                        6, (0, 140, 255), -1,
+                    )
 
                 if packet.hand is not None:
                     cx = int(packet.hand.cursor[0] * PANEL_W)
@@ -223,7 +244,7 @@ def main() -> None:
 
                 hand_frames += packet.hand is not None
                 face_frames += packet.head_yaw is not None
-                rejected_frames += tracker.rejected_hand
+                both_frames += len(packet.hands) == 2
 
                 if len(acc["loop"]) >= WINDOW:
                     n = len(acc["loop"])
@@ -239,28 +260,27 @@ def main() -> None:
                         f"skipped {skipped_frames} | "
                         f"hands {hand_frames}/{n} | "
                         f"faces {face_frames}/{n} | "
-                        f"rejected {rejected_frames}/{n} | "
+                        f"both {both_frames}/{n} | "
                         f"speech overflow {speech.overflow_count}"
                     )
 
                     for values in acc.values():
                         values.clear()
 
-                    hand_frames = face_frames = rejected_frames = 0
+                    hand_frames = face_frames = both_frames = 0
                     skipped_frames = 0
 
                 if key == ord("q"):
                     break
 
                 if key == ord("s"):
-                    tracker.cursor.smooth = not tracker.cursor.smooth
-                    tracker.cursor.reset()
+                    tracker.set_smoothing(not tracker.cursor.smooth)
 
                 if key in TAGS:
                     tag = TAGS[key]
                     for values in acc.values():
                         values.clear()
-                    hand_frames = face_frames = rejected_frames = 0
+                    hand_frames = face_frames = both_frames = 0
                     skipped_frames = 0
                     print(f"--- tag set: {tag} ---")
 

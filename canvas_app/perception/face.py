@@ -14,6 +14,8 @@ from typing import Optional, Tuple
 import mediapipe as mp
 import numpy as np
 
+from canvas_app.common.config import TRACKING
+
 
 class FaceTracker:
     """Estimate calibrated head yaw and pitch in degrees."""
@@ -27,7 +29,7 @@ class FaceTracker:
     ) -> None:
         if model_path is None:
             project_root = Path(__file__).resolve().parents[2]
-            model_path = str(project_root / "models" / "face_landmarker.task")
+            model_path = str(project_root / TRACKING.face_model_path)
 
         if not Path(model_path).is_file():
             raise FileNotFoundError(
@@ -44,6 +46,7 @@ class FaceTracker:
             min_face_presence_confidence=detection_confidence,
             min_tracking_confidence=tracking_confidence,
             output_facial_transformation_matrixes=True,
+            output_face_blendshapes=True,
         )
 
         self._landmarker = (
@@ -57,6 +60,14 @@ class FaceTracker:
         }
 
         self.detected = False
+        # Raw head angles (degrees) from the last frame: no neutral offset, no dead zone.
+        # Gaze calibration (perception/gaze.py) works on these.
+        self.raw_yaw: Optional[float] = None
+        self.raw_pitch: Optional[float] = None
+        # Last frame's face landmarks (478, 3) normalised image coords, and blendshape scores
+        # (e.g. eyeBlinkLeft). Used by Face ID (alignment, liveness) and the UI.
+        self.landmarks: Optional[np.ndarray] = None
+        self.blendshapes: dict = {}
         self._neutral_yaw: Optional[float] = None
         self._neutral_pitch: Optional[float] = None
         self.dead_zone_degrees = float(dead_zone_degrees)
@@ -134,6 +145,9 @@ class FaceTracker:
         self.detected = bool(matrices)
 
         if not self.detected:
+            self.raw_yaw = self.raw_pitch = None
+            self.landmarks = None
+            self.blendshapes = {}
             self.timings = {
                 "prep": (t1 - t0) * 1000,
                 "mediapipe": (t2 - t1) * 1000,
@@ -142,8 +156,13 @@ class FaceTracker:
             return None, None
 
         matrix = np.asarray(matrices[0], dtype=np.float64)
+        if result.face_landmarks:
+            self.landmarks = np.array([[p.x, p.y, p.z] for p in result.face_landmarks[0]], dtype=np.float32)
+        if result.face_blendshapes:
+            self.blendshapes = {c.category_name: float(c.score) for c in result.face_blendshapes[0]}
 
         raw_yaw, raw_pitch = self._extract_angles(matrix)
+        self.raw_yaw, self.raw_pitch = raw_yaw, raw_pitch
 
         if self._neutral_yaw is not None:
             yaw = self._angle_difference(

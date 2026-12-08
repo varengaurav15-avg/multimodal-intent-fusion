@@ -5,7 +5,7 @@ Keep this file in sync with `canvas_app/common/vocabulary.py`. Do not change aft
 ## 1. Gesture classes (8 + 1)
 
 The temporal recogniser (1D-CNN over hand landmarks) outputs 9 classes: the 8 gestures below plus `none`.
-Use the **right hand**, in the mirrored (selfie) view. Each clip is about 1 second, resampled to 32 frames.
+Use **either hand**, in the mirrored (selfie) view. Directions are as the user sees them: `swipe_left` is a leftward flick with either hand. Each clip is about 1 second, resampled to 32 frames.
 
 | # | Class | Hand shape | Motion | Meaning |
 |---|---|---|---|---|
@@ -68,7 +68,8 @@ Example phrases:
 
 ## 5. Decisions and limits
 
-- Right hand only. Left-handed use is a stated limitation, not a goal.
+- Both hands are tracked. Each hand has its own cursor filter. When both are visible, the dominant hand (`dominant_hand` in `config.py`, default right) drives the cursor; with one hand visible, that hand drives it.
+- Every recorded clip stores which hand performed it. Record each gesture with both hands, and give the recogniser handedness as an input. Do not mirror left-hand clips into right-hand ones, because mirroring turns `swipe_left` into a rightward swipe.
 - American English Vosk model. If recognition of your accent is poor, test the Indian English model later (`vosk-model-small-en-in`) and keep the same vocabulary.
 - 8 classes follow the timeline. The engagement gesture is one of the 8, so a single recogniser handles both commands and the on/off toggle.
-- Data targets (to be reported honestly if lower): about 25 clips per gesture per participant, and about 10 minutes of non-command movement per participant, with right-hand participants held out for testing.
+- Data targets (to be reported honestly if lower): about 25 clips per gesture per participant, and about 10 minutes of non-command movement per participant, with test participants held out entirely from training (leave-one-person-out).

@@ -1,5 +1,10 @@
 # PROJECT_STATUS.md
 <!-- Last updated: 2026-11-27 · Do not commit without owner review -->
+<!-- 2026-12-07 (Varun's copy): upgraded to MediaPipe 1.3.0 Tasks API (Hand + Face Landmarker), NumPy 2, OpenCV 5.1,
+ONNX Runtime 1.32; added per-user gaze calibration (perception/gaze.py, calibrate_gaze.py); added canvas_app/learning/
+(4 gesture models: cnn, gru, transformer, stgcn; LOPO training with temperature scaling and FAR-based threshold;
+HaGRIDv2 landmark pretraining; ONNX live recogniser); tests/ (pytest). Report text: docs/final_report_updates.md -->
+<!-- 2026-12-03 (Varun's copy): switched hand tracking from right-hand-only to both hands. Other sections still describe 27 Nov state. -->
 
 > [!IMPORTANT]
 > This file is the single authoritative project-continuity record.
@@ -56,7 +61,7 @@ The system must:
 
 | Choice | Current value | Rationale / notes |
 |---|---|---|
-| Supported hand | Right hand only | Current implementation limitation; `vocabulary.py` has `HAND = "right"` with the note "stated limitation". The synopsis has not been verified to call this an explicit non-goal. |
+| Supported hands | Both hands (changed 2026-12-03) | `vocabulary.py` has `HANDS = ("left", "right")`. `HandTracker` returns every tracked hand, dominant first; `config.dominant_hand` (default `"right"`) picks the cursor hand when both are visible. Gesture clips must record handedness. |
 | Gesture shapes | 8 gesture classes + `none` (non-command) — **shape names frozen** in `vocabulary.py` on 2026-11-27 | Required by temporal recogniser; names must not change after data collection starts |
 | Gesture-to-command mapping | See §1c — **frozen** in `vocabulary.py` on 2026-11-27 (owner-confirmed) | Confirmed by owner 2026-11-27; names and mappings must not change after data collection starts |
 | Temporal window | 32 frames (~1 s), resampled | Chosen to capture motion duration; not mandated by synopsis |
@@ -225,7 +230,7 @@ All paths relative to `~/Desktop/canvas-project/`.
 | `canvas_app/common/camera.py` | Cross-platform webcam helper. Selects `CAP_DSHOW` (Windows), `CAP_AVFOUNDATION` (macOS), or default (Linux). Two modes: synchronous (blocking `read()`) and threaded (background thread keeps only the latest frame; older frames are discarded). Context-manager; mirrors frames; timestamps with `time.perf_counter()`. |
 | `canvas_app/common/packet.py` | Data-transfer dataclasses: `PointingRay`, `HandState`, `WordEvent`, `FramePacket`. Image coordinates = normalised 0–1 over camera frame; canvas coordinates = normalised 0–1 over canvas. **`FramePacket.head_yaw` and `head_pitch`** are present as `Optional[float] = None` **placeholder fields** — no face/head-orientation module has been written yet, so they are always `None` at runtime. **`FramePacket.words`** is present as an empty `List[WordEvent]` **placeholder field** — no speech capture module has been written yet, so it is always `[]` at runtime. |
 | `canvas_app/common/config.py` | Frozen `TrackingConfig` dataclass — single source for all tunable numbers. Active values: `model_complexity=0`, `max_hands=2`, `process_scale=0.60`, `camera_width=640`, `camera_height=480`, `camera_fps=30`, `threaded_camera=True`, `cv_threads=None`, `cursor_region=(0.2, 0.1, 0.8, 0.7)`, `cursor_min_cutoff=1.0`, `cursor_beta=0.05`. |
-| `canvas_app/perception/hands.py` | `OneEuroFilter` (adaptive low-pass), `CursorMapper` (active-region clip + filter, reads defaults from `config.py`), `compute_pointing_ray` (index MCP → TIP direction in pixel space using original frame dimensions), `HandTracker` (MediaPipe Hands wrapper; reads all settings from `TrackingConfig`; filters to right hand; exposes `HandState`, `timings`, `rejected_hand`). |
+| `canvas_app/perception/hands.py` | `OneEuroFilter` (adaptive low-pass), `CursorMapper` (active-region clip + filter, reads defaults from `config.py`), `compute_pointing_ray` (index MCP → TIP direction in pixel space using original frame dimensions), `HandTracker` (MediaPipe Hands wrapper; reads all settings from `TrackingConfig`; tracks both hands with one cursor filter per hand; `process()` returns a list of `HandState`, dominant hand first; exposes `primary`, `timings`). |
 | `canvas_app/demo_cursor.py` | Phase 1 demo and measurement entry point. Two-panel OpenCV window (camera left, canvas right). Per-30-frame performance log: `read`, `prep`, `mp`, `post`, `render`, `display` timings (ms), capture-to-tracking `age` (ms), skipped camera frame count, right-hand and rejected-left frame counts. Keys 1–4 tag the measurement scenario; `s` toggles cursor smoothing; `q` quits. |
 | `place_files.py` | Scaffold utility only — not part of the application. Reads the `# PLACE: path/to/file.py` marker at the top of each `.py` file in the project root and moves it to the declared target path. |
 

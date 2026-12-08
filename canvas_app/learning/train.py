@@ -1,0 +1,377 @@
+"""Train and evaluate the gesture recognisers, always on people the model has never seen.
+
+Examples (from the project folder):
+    python -m canvas_app.learning.train --model all                  # compare all 4, LOPO
+    python -m canvas_app.learning.train --model cnn --final          # train the deployed model
+    python -m canvas_app.learning.train --model cnn --init models/pretrained/cnn_hagrid.pt
+
+Evaluation is leave-one-person-out (LOPO): for each participant P, train on everyone else
+and test on P. Inside each fold one training participant is held out as validation, used to
+  1. pick the best epoch (early stopping),
+  2. fit a temperature so confidence scores are honest (temperature scaling),
+  3. pick the confidence threshold tau: the lowest value that keeps false activations on
+     validation 'none' clips at or below --max-far (default 1%).
+Nothing from the test participant is used for any of these choices.
+
+Reported per fold and on average:
+  accuracy, macro_f1      plain classification (argmax), all 9 classes
+  false_activation_rate   'none' clips that would have fired a command (conf >= tau)
+  command_recall          gesture clips accepted AND correct (conf >= tau)
+  wrong_command_rate      gesture clips accepted but WRONG (the dangerous error)
+  ece                     calibration error of the confidence scores (lower is better)
+"""
+from __future__ import annotations
+
+import argparse
+import copy
+import json
+import math
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Dict, List, Optional, Sequence, Tuple
+
+import numpy as np
+import torch
+from torch import nn
+from torch.utils.data import DataLoader
+
+from canvas_app.common.vocabulary import ALL_CLASSES, NON_COMMAND
+from canvas_app.learning.dataset import Clip, ClipDataset, class_weights, load_clips, summary
+from canvas_app.learning.features import N_CHANNELS, N_JOINTS, T_FRAMES
+from canvas_app.learning.models import MODELS, GestureModel, build_model, count_parameters
+
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+
+
+def pick_device(name: str = "auto") -> torch.device:
+    """GPU when available (RTX 4070 on the demo laptop), else CPU. Set CANVAS_DEVICE=cpu to force."""
+    import os
+    name = os.environ.get("CANVAS_DEVICE", name)
+    if name == "auto":
+        name = "cuda" if torch.cuda.is_available() else "cpu"
+    return torch.device(name)
+
+
+DEVICE = pick_device()
+NONE_IDX = ALL_CLASSES.index(NON_COMMAND)
+NUM_CLASSES = len(ALL_CLASSES)
+
+
+@dataclass
+class TrainConfig:
+    epochs: int = 60
+    batch_size: int = 64
+    lr: float = 2e-3
+    weight_decay: float = 1e-2
+    label_smoothing: float = 0.05
+    patience: int = 15
+    max_far: float = 0.01
+    seed: int = 0
+
+
+# ------------------------------------------------------------------ training
+def _logits(model: nn.Module, clips: Sequence[Clip]) -> torch.Tensor:
+    """Logits on the CPU (calibration and metrics run there), computed on the model's device."""
+    model.eval()
+    dev = next(model.parameters()).device
+    with torch.no_grad():
+        x = torch.from_numpy(np.stack([c.features for c in clips]))
+        return torch.cat([model(x[i:i + 1024].to(dev)).float().cpu() for i in range(0, len(x), 1024)])
+
+
+def train_model(name: str, train: Sequence[Clip], val: Sequence[Clip], cfg: TrainConfig,
+                init: Optional[Path] = None, verbose: bool = True) -> GestureModel:
+    torch.manual_seed(cfg.seed)
+    model = build_model(name, NUM_CLASSES)
+    if init is not None:
+        load_backbone(model, init)
+    model.to(DEVICE)
+    loader = DataLoader(ClipDataset(train, train=True, seed=cfg.seed), batch_size=cfg.batch_size,
+                        shuffle=True, drop_last=len(train) > cfg.batch_size)
+    loss_fn = nn.CrossEntropyLoss(weight=class_weights(train, NUM_CLASSES).to(DEVICE),
+                                  label_smoothing=cfg.label_smoothing)
+    opt = torch.optim.AdamW(model.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay)
+    sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=cfg.lr, total_steps=cfg.epochs * len(loader))
+    val_y = torch.tensor([c.label for c in val])
+    best_loss, best_state, bad = math.inf, None, 0
+    for epoch in range(cfg.epochs):
+        model.train()
+        for x, y in loader:
+            x, y = x.to(DEVICE, non_blocking=True), y.to(DEVICE, non_blocking=True)
+            opt.zero_grad(set_to_none=True)
+            loss = loss_fn(model(x), y)
+            loss.backward()
+            nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            opt.step()
+            sched.step()
+        v_loss = nn.functional.cross_entropy(_logits(model, val), val_y).item() if val else 0.0
+        if v_loss < best_loss - 1e-4:
+            best_loss, bad = v_loss, 0
+            best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+        else:
+            bad += 1
+        if verbose and (epoch % 10 == 0 or epoch == cfg.epochs - 1):
+            print(f"    epoch {epoch:3d}  val loss {v_loss:.3f}")
+        if val and bad >= cfg.patience:
+            break
+    if best_state is not None:
+        model.load_state_dict(best_state)
+    model.eval()
+    return model
+
+
+def load_backbone(model: GestureModel, path: Path) -> None:
+    """Copy pretrained weights into the model, skipping the classifier head."""
+    state = torch.load(path, map_location="cpu", weights_only=True)
+    own = model.state_dict()
+    keep = {k: v for k, v in state.items() if not k.startswith("head.") and k in own and own[k].shape == v.shape}
+    model.load_state_dict(keep, strict=False)
+    print(f"    loaded {len(keep)} pretrained tensors from {path.name}")
+
+
+# ------------------------------------------------------------------ calibration
+def fit_temperature(logits: torch.Tensor, labels: torch.Tensor) -> float:
+    """Temperature scaling: one scalar T so softmax(logits / T) gives honest confidences."""
+    if len(labels) == 0:
+        return 1.0
+    log_t = torch.zeros(1, requires_grad=True)
+    opt = torch.optim.LBFGS([log_t], lr=0.1, max_iter=200)
+
+    def closure():
+        opt.zero_grad()
+        loss = nn.functional.cross_entropy(logits / log_t.exp(), labels)
+        loss.backward()
+        return loss
+
+    opt.step(closure)
+    return float(log_t.exp().clamp(0.05, 20.0))
+
+
+def choose_threshold(probs: np.ndarray, labels: np.ndarray, max_far: float) -> float:
+    """Lowest tau whose false activation rate on 'none' clips is <= max_far."""
+    none = labels == NONE_IDX
+    if not none.any():
+        return 0.9
+    pred = probs.argmax(1)
+    conf = probs.max(1)
+    fired_conf = np.where(pred[none] != NONE_IDX, conf[none], 0.0)  # conf of a wrongly fired command
+    for tau in np.round(np.arange(0.30, 0.995, 0.005), 3):
+        if (fired_conf >= tau).mean() <= max_far:
+            return float(tau)
+    return 0.995
+
+
+# ------------------------------------------------------------------ metrics
+def metrics(probs: np.ndarray, labels: np.ndarray, tau: float) -> Dict[str, float]:
+    pred, conf = probs.argmax(1), probs.max(1)
+    acc = float((pred == labels).mean())
+    f1s = []
+    for k in range(NUM_CLASSES):
+        tp = ((pred == k) & (labels == k)).sum()
+        fp = ((pred == k) & (labels != k)).sum()
+        fn = ((pred != k) & (labels == k)).sum()
+        if tp + fp + fn > 0:
+            f1s.append(2 * tp / max(2 * tp + fp + fn, 1))
+    fires = (pred != NONE_IDX) & (conf >= tau)
+    none, cmd = labels == NONE_IDX, labels != NONE_IDX
+    out = {
+        "accuracy": acc,
+        "macro_f1": float(np.mean(f1s)) if f1s else 0.0,
+        "false_activation_rate": float(fires[none].mean()) if none.any() else float("nan"),
+        "command_recall": float((fires & (pred == labels))[cmd].mean()) if cmd.any() else float("nan"),
+        "wrong_command_rate": float((fires & (pred != labels))[cmd].mean()) if cmd.any() else float("nan"),
+        "ece": expected_calibration_error(probs, labels),
+        "n": int(len(labels)),
+    }
+    return out
+
+
+def expected_calibration_error(probs: np.ndarray, labels: np.ndarray, bins: int = 10) -> float:
+    conf, pred = probs.max(1), probs.argmax(1)
+    ece = 0.0
+    for lo in np.linspace(0, 1, bins, endpoint=False):
+        m = (conf > lo) & (conf <= lo + 1 / bins)
+        if m.any():
+            ece += m.mean() * abs((pred[m] == labels[m]).mean() - conf[m].mean())
+    return float(ece)
+
+
+def confusion(probs: np.ndarray, labels: np.ndarray) -> List[List[int]]:
+    cm = np.zeros((NUM_CLASSES, NUM_CLASSES), dtype=int)
+    for t, p in zip(labels, probs.argmax(1)):
+        cm[t, p] += 1
+    return cm.tolist()
+
+
+def _probs(model: nn.Module, clips: Sequence[Clip], temperature: float) -> np.ndarray:
+    return torch.softmax(_logits(model, clips) / temperature, dim=1).numpy()
+
+
+def calibrate(model: nn.Module, val: Sequence[Clip], max_far: float) -> Tuple[float, float]:
+    y = torch.tensor([c.label for c in val])
+    temperature = fit_temperature(_logits(model, val), y)
+    tau = choose_threshold(_probs(model, val, temperature), y.numpy(), max_far)
+    return temperature, tau
+
+
+# ------------------------------------------------------------------ LOPO
+def lopo(name: str, clips: Sequence[Clip], cfg: TrainConfig, init: Optional[Path] = None,
+         extra: Sequence[Clip] = ()) -> Dict:
+    """Leave-one-person-out over OUR participants. `extra` clips (e.g. Jester) are added to the
+    training split of every fold only, never to validation or test."""
+    users = sorted({c.user for c in clips})
+    if len(users) < 3:
+        raise SystemExit("Leave-one-person-out needs clips from at least 3 participants.")
+    folds = []
+    all_probs, all_labels, all_tau = [], [], []
+    for i, test_user in enumerate(users):
+        rest = [u for u in users if u != test_user]
+        val_user = rest[i % len(rest)]
+        train = [c for c in clips if c.user not in (test_user, val_user)] + list(extra)
+        val = [c for c in clips if c.user == val_user]
+        test = [c for c in clips if c.user == test_user]
+        print(f"  fold {i + 1}/{len(users)}: test={test_user} val={val_user} train={len(train)} clips")
+        t0 = time.time()
+        model = train_model(name, train, val, cfg, init=init, verbose=False)
+        temperature, tau = calibrate(model, val, cfg.max_far)
+        probs = _probs(model, test, temperature)
+        labels = np.array([c.label for c in test])
+        m = metrics(probs, labels, tau)
+        m.update(test_user=test_user, val_user=val_user, temperature=temperature, tau=tau,
+                 train_seconds=round(time.time() - t0, 1))
+        folds.append(m)
+        all_probs.append(probs)
+        all_labels.append(labels)
+        print(f"    acc {m['accuracy']:.3f}  F1 {m['macro_f1']:.3f}  FAR {m['false_activation_rate']:.3f}  "
+              f"wrong {m['wrong_command_rate']:.3f}  recall {m['command_recall']:.3f}  tau {tau:.2f}")
+    keys = ["accuracy", "macro_f1", "false_activation_rate", "command_recall", "wrong_command_rate", "ece"]
+    mean = {k: float(np.nanmean([f[k] for f in folds])) for k in keys}
+    std = {k: float(np.nanstd([f[k] for f in folds])) for k in keys}
+    pooled_p, pooled_y = np.concatenate(all_probs), np.concatenate(all_labels)
+    return {"model": name, "parameters": count_parameters(build_model(name, NUM_CLASSES)),
+            "pretrained_from": str(init) if init else None, "extra_clips": len(extra), "config": cfg.__dict__,
+            "mean": mean, "std": std, "folds": folds,
+            "confusion_pooled": confusion(pooled_p, pooled_y), "classes": ALL_CLASSES}
+
+
+# ------------------------------------------------------------------ final model + export
+class _WithEmbedding(nn.Module):
+    """Export wrapper: returns (logits, L2-normalised backbone embedding)."""
+
+    def __init__(self, model: GestureModel) -> None:
+        super().__init__()
+        self.model = model
+
+    def forward(self, x: torch.Tensor):
+        feats = self.model.backbone(x)
+        return self.model.head(feats), nn.functional.normalize(feats, dim=1)
+
+
+def export_onnx(model: GestureModel, path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    model = model.cpu().eval()
+    dummy = torch.zeros(1, T_FRAMES, N_JOINTS, N_CHANNELS)
+    # .eval() on the wrapper: export restores the wrapper's train/eval flag on every submodule
+    # afterwards, and a fresh wrapper starts in training mode (dropout would switch back on).
+    torch.onnx.export(_WithEmbedding(model).eval(), (dummy,), str(path), input_names=["x"],
+                      output_names=["logits", "embedding"],
+                      dynamic_axes={"x": {0: "batch"}, "logits": {0: "batch"}, "embedding": {0: "batch"}},
+                      opset_version=17, dynamo=False)
+
+
+def train_final(name: str, clips: Sequence[Clip], cfg: TrainConfig, out_dir: Path,
+                init: Optional[Path] = None, extra: Sequence[Clip] = ()) -> Dict:
+    users = sorted({c.user for c in clips})
+    val_user = users[-1]
+    train = [c for c in clips if c.user != val_user] + list(extra)
+    val = [c for c in clips if c.user == val_user]
+    print(f"  final model: train on {len(users) - 1} users, calibrate on {val_user}")
+    model = train_model(name, train, val, cfg, init=init)
+    temperature, tau = calibrate(model, val, cfg.max_far)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    torch.save({k: v.cpu() for k, v in model.state_dict().items()}, out_dir / f"{name}.pt")
+    export_onnx(model, out_dir / f"{name}.onnx")
+    meta = {"model": name, "classes": ALL_CLASSES, "temperature": temperature, "tau": tau,
+            "input_shape": [T_FRAMES, N_JOINTS, N_CHANNELS], "trained_users": users,
+            "calibration_user": val_user, "max_far": cfg.max_far, "extra_clips": len(extra),
+            "pretrained_from": str(init) if init else None, "device": str(DEVICE),
+            "created": time.strftime("%Y-%m-%d %H:%M:%S")}
+    (out_dir / f"{name}.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+    print(f"  saved {out_dir / (name + '.onnx')}  (temperature {temperature:.2f}, tau {tau:.2f})")
+    return meta
+
+
+def cap_per_class(clips: Sequence[Clip], cap: int, seed: int = 0) -> List[Clip]:
+    rng = np.random.default_rng(seed)
+    out: List[Clip] = []
+    for k in sorted({c.label for c in clips}):
+        group = [c for c in clips if c.label == k]
+        idx = rng.permutation(len(group))[:cap]
+        out.extend(group[i] for i in idx)
+    return out
+
+
+def print_table(results: List[Dict]) -> None:
+    print("\nLeave-one-person-out results (mean ± std over participants)")
+    print(f"{'model':<12}{'params':>8}  {'acc':>12}  {'macro F1':>12}  {'false act.':>12}  "
+          f"{'wrong cmd':>12}  {'recall':>12}")
+    for r in results:
+        m, s = r["mean"], r["std"]
+        cell = lambda k: f"{m[k]:.3f}±{s[k]:.3f}"  # noqa: E731
+        print(f"{r['model']:<12}{r['parameters']:>8}  {cell('accuracy'):>12}  {cell('macro_f1'):>12}  "
+              f"{cell('false_activation_rate'):>12}  {cell('wrong_command_rate'):>12}  {cell('command_recall'):>12}")
+
+
+def main(argv: Optional[List[str]] = None) -> None:
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--model", default="all", choices=sorted(MODELS) + ["all"])
+    p.add_argument("--data", type=Path, default=PROJECT_ROOT / "data" / "clips")
+    p.add_argument("--results", type=Path, default=PROJECT_ROOT / "results" / "gesture")
+    p.add_argument("--out", type=Path, default=PROJECT_ROOT / "models" / "gesture")
+    p.add_argument("--init", type=Path, default=None,
+                   help="pretrained weights (.pt) for the backbone; use {model} as a placeholder")
+    p.add_argument("--final", action="store_true", help="train the deployable model instead of LOPO")
+    p.add_argument("--epochs", type=int, default=TrainConfig.epochs)
+    p.add_argument("--max-far", type=float, default=TrainConfig.max_far)
+    p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--threads", type=int, default=0, help="CPU threads for PyTorch (0 = default)")
+    p.add_argument("--extra", type=Path, default=None,
+                   help="extra clips added to TRAINING only (e.g. data/clips_jester/train)")
+    p.add_argument("--extra-cap", type=int, default=1500, help="max extra clips per class")
+    p.add_argument("--tag", default="", help="suffix for result files (ablations)")
+    a = p.parse_args(argv)
+    if a.threads:
+        torch.set_num_threads(a.threads)
+
+    clips, skipped = load_clips(a.data)
+    print(summary(clips))
+    if skipped:
+        print(f"Skipped {len(skipped)} files, e.g. {skipped[0]}")
+    if not clips:
+        raise SystemExit(f"No clips found under {a.data}")
+    cfg = TrainConfig(epochs=a.epochs, max_far=a.max_far, seed=a.seed)
+    extra: List[Clip] = []
+    if a.extra:
+        extra = cap_per_class(load_clips(a.extra)[0], a.extra_cap, a.seed)
+        print(f"Extra training clips from {a.extra}: {len(extra)} (max {a.extra_cap} per class)")
+    print(f"Device: {DEVICE}" + (f" ({torch.cuda.get_device_name(0)})" if DEVICE.type == "cuda" else ""))
+    names = sorted(MODELS) if a.model == "all" else [a.model]
+    results = []
+    for name in names:
+        init = Path(str(a.init).format(model=name)) if a.init else None
+        print(f"\n=== {name} ===")
+        if a.final:
+            train_final(name, clips, cfg, a.out, init, extra)
+            continue
+        r = lopo(name, clips, cfg, init, extra)
+        a.results.mkdir(parents=True, exist_ok=True)
+        tag = a.tag or (("_pretrained" if init else "") + ("_extra" if extra else ""))
+        (a.results / f"{name}{tag}_lopo.json").write_text(json.dumps(r, indent=2), encoding="utf-8")
+        results.append(r)
+    if results:
+        print_table(results)
+
+
+if __name__ == "__main__":
+    main()

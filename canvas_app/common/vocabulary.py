@@ -26,7 +26,7 @@ INDEX_TO_CLASS = {i: name for name, i in CLASS_TO_INDEX.items()}
 # Input format for the 1D-CNN
 NUM_LANDMARKS = 21     # MediaPipe Hands landmarks
 SEQUENCE_FRAMES = 32   # each clip is resampled to 32 frames (about 1 second)
-HAND = "right"         # the project supports the right hand only (stated limitation)
+HANDS = ("left", "right")  # gestures are accepted from either hand; clips record which hand was used
 
 # Which gesture drives which command (the voice word is the other half)
 GESTURE_TO_COMMAND = {

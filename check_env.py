@@ -14,6 +14,8 @@ from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parent
 VOSK_MODEL_DIR = PROJECT_ROOT / "models" / "vosk-model-small-en-us-0.15"
+MODEL_FILES = [PROJECT_ROOT / "models" / "hand_landmarker.task",
+               PROJECT_ROOT / "models" / "face_landmarker.task"]
 
 results = []
 
@@ -58,9 +60,12 @@ def check_imports():
 
 
 def check_camera_and_mediapipe():
+    """Runs the project's own hand and face trackers (MediaPipe Tasks API) on the webcam."""
     try:
         import cv2
-        import mediapipe as mp
+        sys.path.insert(0, str(PROJECT_ROOT))
+        from canvas_app.perception.face import FaceTracker
+        from canvas_app.perception.hands import HAND_CONNECTIONS, HandTracker
     except Exception as exc:  # noqa: BLE001
         report("camera + mediapipe", False, f"import failed: {exc}")
         return
@@ -68,17 +73,21 @@ def check_camera_and_mediapipe():
     cap = open_camera(0)
     if not cap.isOpened():
         report("camera opens", False,
-               "Check camera permission (macOS: System Settings > Privacy & Security > Camera; "
-               "Windows: Settings > Privacy > Camera) and close other apps using the camera.")
+               "Check camera permission (Windows: Settings > Privacy > Camera; "
+               "macOS: System Settings > Privacy & Security > Camera) and close other apps using it.")
         return
     report("camera opens", True)
 
-    hands = mp.solutions.hands.Hands(max_num_hands=1, min_detection_confidence=0.5,
-                                     min_tracking_confidence=0.5)
-    face = mp.solutions.face_mesh.FaceMesh(max_num_faces=1, refine_landmarks=True)
-    report("mediapipe hands + face mesh start", True)
+    try:
+        hands = HandTracker()
+        face = FaceTracker()
+    except Exception as exc:  # noqa: BLE001
+        cap.release()
+        report("mediapipe hand + face landmarkers start", False, str(exc))
+        return
+    report("mediapipe hand + face landmarkers start", True)
 
-    print("      Showing a 3-second preview. Hold up your hand. Press q to stop early.")
+    print("      Showing a 3-second preview. Hold up a hand. Press q to stop early.")
     frames, hand_frames, face_frames = 0, 0, 0
     start = time.time()
     while time.time() - start < 3.0:
@@ -86,16 +95,18 @@ def check_camera_and_mediapipe():
         if not ok:
             continue
         frame = cv2.flip(frame, 1)
-        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-        hand_res = hands.process(rgb)
-        face_res = face.process(rgb)
+        now = time.perf_counter()
+        states = hands.process(frame, now)
+        yaw, _pitch = face.process(frame, now)
         frames += 1
-        if hand_res.multi_hand_landmarks:
+        h, w = frame.shape[:2]
+        if states:
             hand_frames += 1
-            for lm in hand_res.multi_hand_landmarks:
-                mp.solutions.drawing_utils.draw_landmarks(
-                    frame, lm, mp.solutions.hands.HAND_CONNECTIONS)
-        if face_res.multi_face_landmarks:
+            for state in states:
+                pts = [(int(x * w), int(y * h)) for x, y, _ in state.landmarks]
+                for i, j in HAND_CONNECTIONS:
+                    cv2.line(frame, pts[i], pts[j], (255, 255, 255), 2)
+        if yaw is not None:
             face_frames += 1
         cv2.imshow("check_env (press q)", frame)
         if cv2.waitKey(1) & 0xFF == ord("q"):
@@ -172,6 +183,12 @@ def check_microphone():
         )
 
 
+def check_model_files():
+    for path in MODEL_FILES:
+        report(f"model file {path.name}", path.is_file(),
+               str(path) if path.is_file() else "missing - run setup.bat")
+
+
 def check_vosk_model():
     found = VOSK_MODEL_DIR.is_dir()
     detail = str(VOSK_MODEL_DIR) if found else (
@@ -184,6 +201,7 @@ if __name__ == "__main__":
     check_python()
     check_imports()
     check_torch()
+    check_model_files()
     check_camera_and_mediapipe()
     check_microphone()
     check_vosk_model()

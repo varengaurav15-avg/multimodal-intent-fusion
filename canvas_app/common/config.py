@@ -15,12 +15,19 @@ from typing import Optional, Tuple
 
 @dataclass(frozen=True)
 class TrackingConfig:
-    # ---- MediaPipe Hands
-    model_complexity: int = 0
+    # ---- MediaPipe Hand Landmarker (Tasks API)
+    hand_model_path: str = "models/hand_landmarker.task"
+    face_model_path: str = "models/face_landmarker.task"
+    # Camera mirrors frames (selfie view). The Tasks API labels hands for an un-mirrored
+    # image, so HandTracker flips the labels back when this is True.
+    frames_mirrored: bool = True
     max_hands: int = 2
     process_scale: float = 0.60
     detection_confidence: float = 0.6
     tracking_confidence: float = 0.5
+    # Hand that drives the cursor when both hands are visible.
+    # With one hand visible, that hand drives the cursor whichever it is.
+    dominant_hand: str = "right"
 
     # ---- Camera
     camera_index: int = 0

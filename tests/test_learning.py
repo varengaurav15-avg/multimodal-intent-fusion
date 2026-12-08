@@ -1,0 +1,124 @@
+"""Gesture pipeline tests: features, augmentation, models, ONNX export, training loop."""
+import json
+import sys
+from pathlib import Path
+
+import numpy as np
+import pytest
+import torch
+
+sys.path.insert(0, str(Path(__file__).parent))
+from synthetic import make_dataset  # noqa: E402
+
+from canvas_app.common.vocabulary import ALL_CLASSES
+from canvas_app.learning import augment as A
+from canvas_app.learning import features as F
+from canvas_app.learning.models import HAND_EDGES, MODELS, build_model
+
+
+def test_hand_edges_match_mediapipe():
+    import mediapipe as mp
+    mp_edges = {(c.start, c.end) for c in mp.tasks.vision.HandLandmarksConnections.HAND_CONNECTIONS}
+    assert {tuple(sorted(e)) for e in HAND_EDGES} == {tuple(sorted(e)) for e in mp_edges}
+
+
+def test_features_shape_and_invariance():
+    rng = np.random.default_rng(0)
+    lm = rng.uniform(0.3, 0.6, (40, 21, 3)).astype(np.float32)
+    f1 = F.make_features(lm, "Right")
+    assert f1.shape == (32, 21, 5) and np.all(f1[..., 4] == 1)
+    # moving the whole clip or scaling it about the wrist must not change the features
+    shifted = lm.copy(); shifted[..., :2] += 0.1
+    assert np.allclose(F.make_features(shifted, "Right"), f1, atol=1e-5)
+    assert np.all(F.make_features(lm, "left")[..., 4] == -1)
+
+
+def test_features_fill_and_reject_missing():
+    lm = np.random.default_rng(1).uniform(0.3, 0.6, (30, 21, 3)).astype(np.float32)
+    lm[5] = np.nan
+    assert F.make_features(lm, "Right") is not None
+    lm[:20] = np.nan
+    assert F.make_features(lm, "Right") is None
+
+
+def test_augment_never_mirrors():
+    rng = np.random.default_rng(0)
+    clip = np.zeros((32, 21, 5), np.float32)
+    clip[:, :, 2] = np.linspace(0, -3, 32)[:, None]    # leftward path
+    clip[..., 4] = 1
+    for _ in range(200):
+        out = A.augment(clip, rng)
+        assert out[-1, 0, 2] < 0            # still moves left
+        assert np.all(out[..., 4] == 1)     # handedness untouched
+
+
+@pytest.mark.parametrize("name", sorted(MODELS))
+def test_models_forward_backward_and_static_input(name):
+    m = build_model(name, len(ALL_CLASSES))
+    x = torch.randn(4, 32, 21, 5, requires_grad=True)
+    out = m(x)
+    assert out.shape == (4, len(ALL_CLASSES))
+    out.sum().backward()
+    m.replace_head(34)
+    assert m(x).shape == (4, 34)
+
+
+def test_lopo_and_final_end_to_end(tmp_path):
+    from canvas_app.learning import train as T
+    make_dataset(tmp_path / "clips", users=4, per_class=10)
+    T.main(["--model", "cnn", "--data", str(tmp_path / "clips"), "--results", str(tmp_path / "res"),
+            "--epochs", "25"])
+    r = json.loads((tmp_path / "res" / "cnn_lopo.json").read_text())
+    assert len(r["folds"]) == 4 and 0.0 <= r["mean"]["false_activation_rate"] <= 1.0
+    T.main(["--model", "cnn", "--final", "--data", str(tmp_path / "clips"), "--out", str(tmp_path / "out"),
+            "--epochs", "25"])
+    meta = json.loads((tmp_path / "out" / "cnn.json").read_text())
+    assert meta["classes"] == ALL_CLASSES and 0.3 <= meta["tau"] <= 0.995
+    assert (tmp_path / "out" / "cnn.onnx").exists()
+
+
+def test_threshold_respects_far_target():
+    from canvas_app.learning.train import NONE_IDX, choose_threshold
+    rng = np.random.default_rng(0)
+    probs = rng.dirichlet(np.ones(9), 500)
+    labels = np.full(500, NONE_IDX)
+    tau = choose_threshold(probs, labels, 0.01)
+    pred, conf = probs.argmax(1), probs.max(1)
+    assert ((pred != NONE_IDX) & (conf >= tau)).mean() <= 0.01
+
+
+def test_pretrain_parser_and_backbone_transfer(tmp_path):
+    from canvas_app.learning import pretrain_hagrid as P
+    from canvas_app.learning.train import load_backbone
+    rng = np.random.default_rng(0)
+    ann = {}
+    for i in range(120):
+        pts = rng.uniform(0.2, 0.8, (21, 2)).tolist()
+        ann[f"img{i}"] = {"bboxes": [[0, 0, 1, 1], [0, 0, 1, 1]], "labels": ["peace" if i % 2 else "fist", "no_gesture"],
+                          "hand_landmarks": [pts, []], "user_id": f"u{i % 30}"}
+    (tmp_path / "ann").mkdir()
+    (tmp_path / "ann" / "train.json").write_text(json.dumps(ann))
+    P.main(["--ann", str(tmp_path / "ann"), "--model", "stgcn", "--epochs", "1", "--out", str(tmp_path / "pre")])
+    m = build_model("stgcn", len(ALL_CLASSES))
+    before = m.head[1].weight.clone()
+    load_backbone(m, tmp_path / "pre" / "stgcn_hagrid.pt")
+    assert torch.equal(before, m.head[1].weight)  # head untouched, backbone loaded
+
+
+def test_recognizer_fires_once_per_gesture(tmp_path):
+    from canvas_app.common.packet import HandState, PointingRay
+    from canvas_app.learning import train as T
+    from canvas_app.learning.recognizer import GestureRecognizer
+    make_dataset(tmp_path / "clips", users=4, per_class=10)
+    T.main(["--model", "transformer", "--final", "--data", str(tmp_path / "clips"),
+            "--out", str(tmp_path / "out"), "--epochs", "30"])
+    rec = GestureRecognizer("transformer", tmp_path / "out", tau=0.0, confirm_frames=2)
+    z = np.load(next((tmp_path / "clips" / "U0" / "swipe_down").glob("*.npz")))
+    lm = z["landmarks"]
+    fired = []
+    for i, frame in enumerate(np.concatenate([lm, lm[-1:].repeat(15, 0)])):
+        if np.isnan(frame).any():
+            frame = lm[0]
+        hs = HandState(frame, "Right", 0.9, PointingRay((0, 0), (0, -1)), (0.5, 0.5))
+        fired += rec.update([hs], i / 30.0)
+    assert len(fired) <= 1   # never repeats while the hand stays in the same gesture

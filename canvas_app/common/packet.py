@@ -40,7 +40,9 @@ class WordEvent:
 class FramePacket:
     timestamp: float                 # perf_counter seconds
     frame_index: int
-    hand: Optional[HandState] = None
+    hands: List[HandState] = field(default_factory=list)  # every tracked hand, dominant first
+    hand: Optional[HandState] = None     # primary hand (drives the cursor); same as hands[0]
     head_yaw: Optional[float] = None     # filled by the face module (degrees)
     head_pitch: Optional[float] = None
+    gaze: Optional[Tuple[float, float]] = None  # calibrated head-direction point on the canvas, 0..1
     words: List[WordEvent] = field(default_factory=list)  # filled by the speech module

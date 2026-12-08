@@ -4,13 +4,33 @@ __pycache__/
 .DS_Store
 Thumbs.db
 
-# Large or generated files stay out of Git
+# Large or generated files stay out of Git (re-created by setup.bat / tools\download_all.bat)
 models/
 data/
 logs/
+results/
+wheelhouse/
 *.pt
 *.pth
+*.onnx
+*.zip
+*.task
 
+# Secrets
 .env
 .env.*
 !.env.example
+
+# Local run logs and diagnostics
+*_log.txt
+setup_log.txt
+run_log.txt
+test_log.txt
+check_log.txt
+server_log.txt
+.pytest_cache/
+tools/debug_onnx.*
+tools/git_check.bat
+tools/publish_repo.bat
+tools/publish_check.bat
+web/node_modules/
