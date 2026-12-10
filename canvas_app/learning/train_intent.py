@@ -121,12 +121,17 @@ def export_onnx(model, threshold: float, path: Path, meta: Dict) -> None:
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--model", default="cnn", help="gesture model whose confidence is used")
+    ap.add_argument("--model", default="active",
+                    help="gesture model whose confidence is used ('active' = models/gesture/active.json)")
     ap.add_argument("--clips", default=str(PROJECT_ROOT / "data" / "clips"))
     ap.add_argument("--max-far", type=float, default=0.01)
     args = ap.parse_args()
     import onnxruntime as ort
     gdir = PROJECT_ROOT / "models" / "gesture"
+    if args.model == "active":
+        active = gdir / "active.json"
+        args.model = json.loads(active.read_text(encoding="utf-8")).get("name", "cnn") if active.is_file() else "cnn"
+        print(f"Gesture model for the intent gate: {args.model}")
     meta = json.loads((gdir / f"{args.model}.json").read_text(encoding="utf-8"))
     sess = ort.InferenceSession(str(gdir / f"{args.model}.onnx"), providers=["CPUExecutionProvider"])
     none_idx = meta["classes"].index("none")
@@ -166,3 +171,5 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+    from canvas_app.common.process import exit_after_gpu_run
+    exit_after_gpu_run()

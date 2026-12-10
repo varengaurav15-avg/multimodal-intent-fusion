@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import math
 import logging
 import threading
 import time
@@ -47,8 +48,30 @@ def _json_default(o: Any) -> Any:
     return str(o)
 
 
+def _finite(o: Any) -> Any:
+    """NaN / infinity -> None, recursively (numpy values converted first)."""
+    if isinstance(o, float):
+        return o if math.isfinite(o) else None
+    if isinstance(o, dict):
+        return {k: _finite(v) for k, v in o.items()}
+    if isinstance(o, (list, tuple)):
+        return [_finite(v) for v in o]
+    try:
+        import numpy as np
+        if isinstance(o, (np.generic, np.ndarray)):
+            return _finite(o.tolist())
+    except ImportError:
+        pass
+    return o
+
+
 def dumps(obj: Any) -> str:
-    return json.dumps(obj, default=_json_default, separators=(",", ":"))
+    """Strict JSON for the browser. Python writes NaN for a missing number (e.g. hand speed of a
+    voice-only command), which JSON.parse rejects: the whole message, a decision included, was lost."""
+    try:
+        return json.dumps(obj, default=_json_default, separators=(",", ":"), allow_nan=False)
+    except ValueError:
+        return json.dumps(_finite(obj), default=_json_default, separators=(",", ":"), allow_nan=False)
 
 
 class Hub:
@@ -140,6 +163,12 @@ def create_app(opts: Optional[RuntimeOptions] = None, runtime: Optional[Runtime]
             rt.ui_command(str(msg.get("command")), msg.get("target"))
         elif kind == "toggle":
             rt.set_toggle(bool(msg.get("on")))
+        elif kind == "wake":               # the user tapped the assistant's orb: same as "Hey Nova"
+            rt.ui_wake()
+        elif kind == "speaking":           # UI text-to-speech started/stopped: ignore our own voice
+            rt.set_speaking(bool(msg.get("on")))
+        elif kind == "proactive":          # UI switch: may the assistant speak up on its own?
+            rt.set_proactive(bool(msg.get("on")), announce=False)
         elif kind == "text":
             threading.Thread(target=typed_command, args=(str(msg.get("text", "")),), daemon=True).start()
         elif kind == "trial_target_hit":
@@ -273,13 +302,22 @@ def create_app(opts: Optional[RuntimeOptions] = None, runtime: Optional[Runtime]
     def record_delete_last() -> Dict[str, Any]:
         return {"deleted": rt.recorder.delete_last()}
 
+    @app.get("/api/setup/plan")
+    def setup_plan(hand: str = "right") -> Dict[str, Any]:
+        """The one-minute gesture setup for a new user: 2 takes of each gesture, one hand."""
+        from canvas_app.security.onboarding import setup_plan as plan
+        if hand not in ("right", "left"):
+            raise HTTPException(400, "hand must be right or left")
+        return plan(hand)
+
     @app.post("/api/gestures/enroll")
     def gesture_enroll() -> Dict[str, Any]:
         """Personal gesture prototypes from this user's own recorded clips."""
-        if rt.recognizer is None:
-            raise HTTPException(400, "Gesture model not trained yet")
         if rt.user.id == "guest":
             raise HTTPException(400, "Enroll your face first")
+        if rt.recognizer is None:       # takes are kept; prototypes get built when a model loads
+            return {"ok": True, "pending": True,
+                    "message": "Saved. Your gestures will be personalised once the gesture model is ready."}
         from canvas_app.learning.enrollment import enroll_from_clips
         path = rt.store.path(rt.user.id, "gesture_protos.npz")
         try:
@@ -310,6 +348,8 @@ def create_app(opts: Optional[RuntimeOptions] = None, runtime: Optional[Runtime]
     def reset_workorder() -> Dict[str, Any]:
         """Setup-screen reset (between rehearsals). The in-scene 'reset' command is operator-only."""
         rt.work.reset_state()
+        rt.proactive.reset()
+        rt.assistant.reset()
         rt.emit("workorder", **rt.work.state())
         return {"ok": True}
 

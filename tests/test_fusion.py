@@ -71,6 +71,16 @@ def test_command_without_target_asks_which_part():
     assert d.kind == "clarify" and d.extra.get("ask") == "target"
 
 
+def test_named_part_counts_even_when_hidden_in_the_view():
+    # The 3-D view reports "square" as occluded (selectable=False). Saying its name must still work;
+    # pointing at the hidden spot must not select it.
+    hidden = [TARGETS[0], Target("square", "square", 0.55, 0.5, 0.04, selectable=False)]
+    e = engine()
+    d = e.decide({"voice": ev("voice", {"delete": 1}, {"square": 1.0})}, hidden)
+    assert d.kind == "execute" and d.best.candidate.target == "square"
+    assert point_to_target_probs((0.55, 0.5), 0.02, hidden) == {"circle": 1.0}
+
+
 def test_many_parts_do_not_dilute_the_margin():
     # 60 parts on screen; speech says "delete this", hand clearly on part 30.
     parts = [Target(f"p{i}", f"part {i}", (i % 10) / 10 + 0.05, (i // 10) / 6 + 0.05, 0.02) for i in range(60)]

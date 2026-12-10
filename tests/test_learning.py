@@ -70,6 +70,10 @@ def test_lopo_and_final_end_to_end(tmp_path):
             "--epochs", "25"])
     r = json.loads((tmp_path / "res" / "cnn_lopo.json").read_text())
     assert len(r["folds"]) == 4 and 0.0 <= r["mean"]["false_activation_rate"] <= 1.0
+    # scored the live way too (replay + after the 2-take quick setup), recipe recorded for select_best
+    for k in ("live_recall", "live_wrong", "live_false_fire", "live_score", "personal_live_recall"):
+        assert k in r["mean"], k
+    assert r["recipe"]["crops"] is True
     T.main(["--model", "cnn", "--final", "--data", str(tmp_path / "clips"), "--out", str(tmp_path / "out"),
             "--epochs", "25"])
     meta = json.loads((tmp_path / "out" / "cnn.json").read_text())
@@ -122,3 +126,19 @@ def test_recognizer_fires_once_per_gesture(tmp_path):
         hs = HandState(frame, "Right", 0.9, PointingRay((0, 0), (0, -1)), (0.5, 0.5))
         fired += rec.update([hs], i / 30.0)
     assert len(fired) <= 1   # never repeats while the hand stays in the same gesture
+
+
+def test_class_weights_absent_classes_get_zero():
+    # Jester has 3 of our 9 classes; a large weight on absent classes + label smoothing made
+    # the pre-trained model predict classes that were never in the data (val accuracy ~0).
+    from types import SimpleNamespace
+    from canvas_app.learning.dataset import class_weights
+    clips = ([SimpleNamespace(label=2)] * 3039 + [SimpleNamespace(label=5)] * 2468      # Jester's real counts
+             + [SimpleNamespace(label=8)] * 6000)
+    w = class_weights(clips, len(ALL_CLASSES)).numpy()
+    assert all(w[k] == 0 for k in range(len(ALL_CLASSES)) if k not in (2, 5, 8))
+    assert w[5] > w[2] > w[8] > 0 and abs(w[[2, 5, 8]].mean() - 1.0) < 1e-6
+    logits = torch.zeros(1, len(ALL_CLASSES), requires_grad=True)
+    loss = torch.nn.CrossEntropyLoss(weight=torch.tensor(w), label_smoothing=0.05)(logits, torch.tensor([8]))
+    loss.backward()
+    assert int(torch.argmin(logits.grad)) == 8      # the gradient step favours the true class

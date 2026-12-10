@@ -71,13 +71,18 @@ def enroll_from_clips(recognizer, user: str, out_path: Path, clip_root: Path = N
     from canvas_app.common.vocabulary import ALL_CLASSES
     from canvas_app.learning.dataset import load_clips
     from canvas_app.recording.recorder import CLIP_DIR
-    clips, _ = load_clips(Path(clip_root or CLIP_DIR) / user)
+    # whole takes + their live-length windows: the prototype should look like what the live
+    # recogniser sees (a 1.0 s window), not only the 1.2-2.0 s recording
+    clips, _ = load_clips(Path(clip_root or CLIP_DIR) / user, crops=True)
     embs: Dict[str, List[np.ndarray]] = {}
+    takes: Dict[str, int] = {}
     for c in clips:
         _, emb = recognizer._run(c.features)            # noqa: SLF001 - same model as at run time
         if emb is not None:
             embs.setdefault(ALL_CLASSES[c.label], []).append(np.asarray(emb, np.float32))
-    embs = {k: v for k, v in embs.items() if len(v) >= min_per_class}
+            if not c.crop:
+                takes[ALL_CLASSES[c.label]] = takes.get(ALL_CLASSES[c.label], 0) + 1
+    embs = {k: v for k, v in embs.items() if takes.get(k, 0) >= min_per_class}
     if not any(k != NON_COMMAND for k in embs):
         raise ValueError(f"Record at least {min_per_class} takes of each gesture first.")
     protos = build_prototypes(embs)

@@ -26,8 +26,12 @@ NUMBER_WORDS = {
     "sixteen": 16, "seventeen": 17, "eighteen": 18, "nineteen": 19, "twenty": 20, "thirty": 30,
 }
 ORDINALS = {"first": 1, "second": 2, "third": 3, "fourth": 4, "fifth": 5, "sixth": 6, "seventh": 7,
-            "eighth": 8, "ninth": 9, "tenth": 10}
+            "eighth": 8, "ninth": 9, "tenth": 10, "eleventh": 11, "twelfth": 12, "thirteenth": 13,
+            "fourteenth": 14, "fifteenth": 15, "sixteenth": 16, "seventeenth": 17, "eighteenth": 18}
 DEICTIC = {"this", "that", "it", "here", "there", "these", "those", "one"}
+# "one" after these words is a pronoun ("a new one", "the cracked one"), not part number 1
+PRONOUN_BEFORE_ONE = {"the", "other", "which", "cracked", "broken", "loose", "new", "a", "another", "old",
+                      "bad", "good", "same", "next", "last", "hot", "damaged", "faulty", "right", "left"}
 YES = {"yes", "yeah", "yep", "confirm", "confirmed", "affirmative", "sure", "okay", "ok", "proceed"}
 YES_PHRASES = ("go ahead", "do it", "yes please", "that's right", "thats right", "correct")
 NO = {"no", "nope", "cancel", "stop", "abort", "negative"}
@@ -35,6 +39,35 @@ NO_PHRASES = ("never mind", "nevermind", "don't", "do not", "not that")
 CHOICE_1 = ("first", "first one", "the first", "one", "option one", "left one", "the left one", "number one")
 CHOICE_2 = ("second", "second one", "the second", "two", "option two", "the other", "other one",
             "right one", "the right one", "number two")
+# keyword fast path (LLM skipped): only for short, plain, clearly heard commands
+FAST_MAX_WORDS = 8
+FAST_MIN_ASR_CONF = 0.6
+NEGATIONS = {"not", "don't", "dont", "never", "instead", "without", "but", "except", "rather", "wait",
+             "no", "cancel", "actually", "unless", "before", "after", "then", "and"}
+QUESTION_WORDS = {"what", "why", "how", "which", "where", "when", "who", "is", "are", "can", "could",
+                  "should", "does", "do", "will", "would", "whats", "what's"}
+WH_WORDS = {"what", "why", "how", "when", "where", "which", "who"}
+AUX_WORDS = {"should", "do", "does", "did", "is", "are", "can", "could", "would", "will", "shall", "must"}
+
+
+def is_wh_question(toks: List[str]) -> bool:
+    """'what should I do next', 'how do I remove blade 7', 'what is the torque': a question, not an
+    order, even though it contains a command word. Polite orders ('could you remove...') don't start
+    with a wh-word, so they are unaffected."""
+    return len(toks) >= 2 and toks[0] in WH_WORDS and (toks[1] in AUX_WORDS or toks[0] in ("why", "whats", "what's"))
+
+
+CALL_WORDS = {"hey", "hi", "hello", "ok", "okay", "yo"}
+
+
+def strip_call(toks: List[str], name: str = "nova") -> List[str]:
+    """Drop a leading call to the assistant ("hey nova", "okay nova", "nova,") so the request
+    itself is parsed: "nova what should I do next" is a question, not the command "next step".
+    Only stripped when the name is there: "okay, remove it" keeps its "okay"."""
+    i = 0
+    while i < min(len(toks), 3) and (toks[i] in CALL_WORDS or toks[i] == name):
+        i += 1
+    return toks[i:] if name in toks[:i] else toks
 
 
 def normalise_text(text: str) -> List[str]:
@@ -104,10 +137,23 @@ class KeywordParser:
                 return self.cmd_words[t]
         return None
 
+    def all_commands(self, toks: List[str]) -> set:
+        """Every command any word or phrase in the text points to (more than one = ambiguous)."""
+        joined = " " + " ".join(toks) + " "
+        found = {name for phrase, name in self.cmd_phrases if " " + " ".join(phrase) + " " in joined}
+        return found | {self.cmd_words[t] for t in toks if t in self.cmd_words}
+
     @staticmethod
     def targets(toks: List[str], targets: Sequence[Target]) -> Optional[Dict[str, float]]:
-        nums = {t for t in toks if t.isdigit()}
-        words = {t for t in toks if not t.isdigit()}
+        # ordinals stay words in the text (choice rules need "the second one"); here "third probe" = probe 3
+        # "that one" / "the other one" / "the first one": "one" is a pronoun there, not part number 1
+        pronoun = {i for i, t in enumerate(toks) if t == "1" and i > 0
+                   and (toks[i - 1] in DEICTIC | PRONOUN_BEFORE_ONE or toks[i - 1] in ORDINALS)}
+        nums = {t for i, t in enumerate(toks) if t.isdigit() and i not in pronoun} | \
+               {str(ORDINALS[t]) for i, t in enumerate(toks)
+                if t in ORDINALS and not (i + 1 < len(toks) and toks[i + 1] == "1")}
+        words = {t for t in toks if not t.isdigit() and t not in ORDINALS}
+        words |= {t[:-1] for t in words if len(t) > 3 and t.endswith("s") and not t.endswith("ss")}  # plurals
         scores: Dict[str, float] = {}
         for tg in targets:
             best = 0.0
@@ -121,14 +167,16 @@ class KeywordParser:
                 num_hit = bool(lnums & nums)
                 if overlap == 0 and not num_hit:
                     continue
-                s = overlap + (2.0 if num_hit else 0.0)
-                best = max(best, s / max(len(lwords) + len(lnums), 1))
+                # coverage of the label + a bonus per matched word: the most specific full match wins
+                # ("vibration sensor 2" beats the alias "sensor 2"; "exhaust cone" beats "cone")
+                coverage = (overlap + (len(lnums) if num_hit else 0)) / max(len(lwords) + len(lnums), 1)
+                best = max(best, coverage + 0.25 * overlap + (0.5 if num_hit else 0.0))
             if best > 0:
                 scores[tg.id] = best
         if not scores:
             return None
         top = max(scores.values())
-        keep = {k: v for k, v in scores.items() if v >= 0.75 * top}
+        keep = {k: v for k, v in scores.items() if v >= 0.9 * top}
         total = sum(keep.values())
         return {k: v / total for k, v in keep.items()}
 
@@ -137,6 +185,7 @@ class SpeechUnderstanding:
     def __init__(self, commands: Sequence[CommandSpec], llm: Optional[LocalLLM] = None) -> None:
         self.set_commands(commands)
         self.llm = llm
+        self.call_name = "nova"            # the assistant's name: a leading "hey nova" is not the request
 
     def set_commands(self, commands: Sequence[CommandSpec]) -> None:
         self.commands = {c.name: c for c in commands}
@@ -161,6 +210,25 @@ class SpeechUnderstanding:
                 return ("choice", 2)
         return None
 
+    def keywords_complete(self, toks: List[str], kw_cmd: Optional[str], kw_tgt: Optional[Dict[str, float]],
+                          d_time: Optional[float], asr_conf: float) -> bool:
+        """True when the keyword parser already has the whole answer, so the LLM adds only delay.
+
+        Plain commands ("inspect blade 7", "mark this", "next step") qualify. Anything the LLM is
+        needed for does not: negation or correction ("don't remove, inspect it"), questions, two
+        commands, an unclear or missing part, long free phrasing, or poorly heard audio.
+        """
+        if kw_cmd is None or asr_conf < FAST_MIN_ASR_CONF or len(toks) > FAST_MAX_WORDS:
+            return False
+        if set(toks) & (NEGATIONS | QUESTION_WORDS) or len(self.parser.all_commands(toks)) != 1:
+            return False
+        spec = self.commands.get(kw_cmd)
+        if spec is None or not spec.needs_target:
+            return not kw_tgt                      # "next step", "undo": no part expected, none heard
+        if kw_tgt:
+            return len(kw_tgt) == 1 and d_time is None        # exactly one named part, no "this" as well
+        return d_time is not None                  # "mark this": the hand/gaze gives the part
+
     @staticmethod
     def deictic_time(words: List[Word]) -> Optional[float]:
         for w in words:
@@ -176,34 +244,52 @@ class SpeechUnderstanding:
                                     latency_ms=tr.latency_ms)
         if not text:
             return base
-        rule = self.rules(text)
+        toks = strip_call(normalise_text(text), self.call_name)
+        if not toks:                       # only "hey nova": the runtime wakes up and waits for the request
+            base.intent, base.source = "other", "wake"
+            return base
+        rule = self.rules(" ".join(toks))
         if rule and rule[0] != "empty" and (pending_question or rule[0] in ("confirm", "cancel")):
             base.intent, base.choice = rule
             base.source, base.understanding_conf = "rules", 0.95
             return base
-        toks = normalise_text(text)
-        kw_cmd = self.parser.command(toks)
+        question = is_wh_question(toks)
+        kw_cmd = None if question else self.parser.command(toks)
         kw_tgt = KeywordParser.targets(toks, targets)
         d_time = self.deictic_time(tr.words)
         kw = SpeechInterpretation(
-            text=text, intent="command" if kw_cmd else "other",
+            text=text, intent="command" if kw_cmd else ("question" if question else "other"),
             command_probs={kw_cmd: 1.0} if kw_cmd else None,
             target_probs=kw_tgt, target_mode="named" if kw_tgt else ("pointed" if d_time else "none"),
             deictic_time=d_time, source="keywords", asr_conf=tr.confidence,
             understanding_conf=0.75 if kw_cmd else 0.0, latency_ms=tr.latency_ms, words=tr.words)
         if not (use_llm and self.llm is not None and self.llm.ready):
             return kw
-        tmap = {t.id: (t.name + (f" (also: {', '.join(t.aliases)})" if t.aliases else "")) for t in targets if t.selectable}
+        if question and tr.confidence >= FAST_MIN_ASR_CONF:     # "what is..." can't be a yes / no / choice either
+            # "what is the torque for ...", "how do I ...": the assistant answers it anyway; asking the
+            # LLM first only to learn that it is a question cost ~1.4 s before the answer could start
+            kw.source, kw.understanding_conf = "keywords-fast", 0.9
+            return kw
+        if not pending_question and self.keywords_complete(toks, kw_cmd, kw_tgt, d_time, tr.confidence):
+            kw.source, kw.understanding_conf = "keywords-fast", 0.9   # LLM skipped: ~0.3 s instead of 1.2-2.5 s
+            return kw
+        # all parts, including ones hidden in the current view: a part can always be named
+        tmap = {t.id: (t.name + (f" (also: {', '.join(t.aliases)})" if t.aliases else "")) for t in targets}
         cmap = {c.name: (c.description or c.name) for c in self.commands.values()}
-        res = self.llm.call(interpret_messages(text, cmap, tmap, context), interpret_schema(list(cmap), list(tmap)))
+        res = self.llm.call(interpret_messages(text, cmap, tmap, context, pending_question),
+                            interpret_schema(list(cmap), list(tmap), pending_question))
         if not res.ok:
             kw.llm_error = res.error
             return kw
-        return self._merge(res.data, kw, res.latency_ms, set(tmap), set(cmap))
+        if question and isinstance(res.data, dict):
+            res.data["intent"] = "question"    # the model sometimes turns "what should I do next" into an order
+        return self._merge(res.data, kw, res.latency_ms, set(tmap), set(cmap), pending_question)
 
     def _merge(self, data: Dict[str, object], kw: SpeechInterpretation, llm_ms: float,
-               valid_t: set, valid_c: set) -> SpeechInterpretation:
+               valid_t: set, valid_c: set, pending_question: bool = False) -> SpeechInterpretation:
         intent = str(data.get("intent", "other"))
+        if intent in ("confirm", "cancel", "choice") and not pending_question:
+            intent = "command"            # nothing was asked: a yes/no/choice label is a model slip
         cmd = str(data.get("command", "none"))
         conf = float(data.get("command_confidence", 0.5) or 0.5)
         conf = min(max(conf if conf <= 1 else conf / 100.0, 0.05), 0.99)
@@ -235,7 +321,9 @@ class SpeechUnderstanding:
         for item in data.get("targets", []) or []:
             if isinstance(item, dict) and item.get("id") in valid_t:
                 tg[item["id"]] = tg.get(item["id"], 0.0) + max(float(item.get("p", 0) or 0), 0.0)
-        if mode == "pointed" or (kw.deictic_time is not None and not tg and not kw.target_probs):
+        # "mark THAT crack on the seventh blade": a part named in the words beats the model's "pointed"
+        if (mode == "pointed" and not kw.target_probs) or (kw.deictic_time is not None and not tg
+                                                            and not kw.target_probs):
             out.target_mode, out.target_probs = "pointed", None
         elif tg or kw.target_probs:
             merged: Dict[str, float] = {}

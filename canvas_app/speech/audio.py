@@ -60,7 +60,10 @@ class Utterance:
 
 
 class UtteranceSegmenter:
-    """Energy VAD with an adaptive threshold: speech = level > noise floor + margin.
+    """Energy VAD with an adaptive threshold: speech starts when the level is `margin_db` above the
+    noise floor (and above `min_level_db`), and continues while it stays `keep_db` lower than that
+    (hysteresis). Without the lower "keep" threshold a quiet voice close to the threshold dipped
+    below it between words and every sentence was cut into fragments ("the there", "tighten").
 
     Includes 300 ms pre-roll so the first word is not clipped, 450 ms hang-over so short
     pauses do not split a command, and a 12 s cap.
@@ -68,10 +71,13 @@ class UtteranceSegmenter:
 
     def __init__(self, on_utterance: Callable[[Utterance], None], meter: NoiseMeter,
                  margin_db: float = 9.0, min_speech_s: float = 0.25, hangover_s: float = 0.45,
-                 preroll_s: float = 0.3, max_s: float = 12.0) -> None:
+                 preroll_s: float = 0.3, max_s: float = 12.0, keep_db: float = 5.0,
+                 min_level_db: float = -56.0) -> None:
         self.on_utterance = on_utterance
         self.meter = meter
         self.margin_db = margin_db
+        self.keep_db = keep_db
+        self.min_level_db = min_level_db
         self.min_blocks = int(min_speech_s * SAMPLE_RATE / BLOCK)
         self.hang_blocks = int(hangover_s * SAMPLE_RATE / BLOCK)
         self.max_blocks = int(max_s * SAMPLE_RATE / BLOCK)
@@ -84,7 +90,9 @@ class UtteranceSegmenter:
 
     def push(self, block: np.ndarray, t: float) -> bool:
         level = rms_db(block)
-        speech = level > max(self.meter.floor_db + self.margin_db, -50.0)
+        start_thr = max(self.meter.floor_db + self.margin_db, self.min_level_db)
+        keep_thr = max(start_thr - self.keep_db, self.meter.floor_db + 3.0)
+        speech = level > (keep_thr if self.in_speech else start_thr)
         self.meter.update(level, speech and self.in_speech)
         if not self.in_speech:
             self.pre.append((block, t))
@@ -115,6 +123,22 @@ class UtteranceSegmenter:
             return
         audio = np.concatenate([b for b, _ in blocks]).astype(np.float32)
         self.on_utterance(Utterance(audio, blocks[0][1], blocks[-1][1] + BLOCK / SAMPLE_RATE, self.peak))
+
+
+def normalise_level(audio: np.ndarray, target_peak: float = 0.5, max_gain_db: float = 24.0) -> np.ndarray:
+    """Automatic gain for one utterance before recognition: a quiet microphone (laptop array mic,
+    user further away) is brought up to a normal level, so Vosk hears words at all and Whisper
+    hallucinates less. Uses the 99.5th percentile instead of the single loudest sample (clicks);
+    never attenuates, never clips."""
+    if audio.size == 0:
+        return audio
+    peak = float(np.percentile(np.abs(audio), 99.5))
+    if peak <= 1e-6:
+        return audio
+    gain = min(10.0 ** (max_gain_db / 20.0), target_peak / peak)
+    if gain <= 1.0:
+        return audio
+    return np.clip(audio * gain, -0.99, 0.99).astype(np.float32)
 
 
 Subscriber = Callable[[np.ndarray, float], None]

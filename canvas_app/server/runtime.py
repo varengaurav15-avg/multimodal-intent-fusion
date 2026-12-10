@@ -33,7 +33,7 @@ from canvas_app.fusion.evidence import (gaze_evidence, gesture_evidence, point_t
                                         speech_quality, voice_evidence)
 from canvas_app.fusion.types import Candidate, Decision, ModalityEvidence, Target
 from canvas_app.gating.gates import EngagementToggle, IntentGate, motion_features
-from canvas_app.maintenance.scenario import (COMMANDS, GESTURE_TO_COMMAND, PARTS, WorkOrder,
+from canvas_app.maintenance.scenario import (COMMANDS, GESTURE_TO_COMMAND, PARTS, TOOLS, WorkOrder,
                                              vocabulary)
 from canvas_app.speech.understanding import SpeechInterpretation
 
@@ -61,6 +61,9 @@ class RuntimeOptions:
     speech_wait_s: float = 0.25              # how long speech waits for a gesture
     max_wait_s: float = 4.0                  # while the user is still talking
     pending_timeout_s: float = 10.0
+    assistant_name: str = "Nova"             # saying the name always reaches the assistant
+    proactive: bool = True                   # the assistant may speak up on its own
+    suggestion_timeout_s: float = 12.0
 
 
 @dataclass
@@ -139,6 +142,9 @@ def default_targets() -> List[Target]:
     return out
 
 
+TOOL_NAMES = {t.id: t.name for t in TOOLS}
+
+
 # ====================================================================== runtime
 class Runtime:
     def __init__(self, opts: Optional[RuntimeOptions] = None) -> None:
@@ -157,7 +163,8 @@ class Runtime:
         self.intent = IntentGate()
         self.work = WorkOrder()
         self.store = ProfileStore()
-        self.eventlog: Optional[EventLog] = EventLog() if self.opts.log else None
+        self.db = self.store.db                    # data/app.db (core/db.py); None = files only
+        self.eventlog: Optional[EventLog] = EventLog(db=self.db) if self.opts.log else None
 
         self.mode = "demo"                         # demo | test
         self.decision_hooks: List[Callable[[Decision, Dict[str, Any]], None]] = []
@@ -180,6 +187,7 @@ class Runtime:
         self.canned_view: Dict[str, Any] = {}
         self._jpeg: Optional[bytes] = None
         self._jpeg_id = 0
+        self._overlay_hands: List[Tuple[np.ndarray, str]] = []   # latest skeletons for the video
         self.jpeg_cond = threading.Condition()
 
         # user / security
@@ -195,6 +203,10 @@ class Runtime:
         self.enroll_meta: Dict[str, str] = {}
         self._face_job: Optional[Tuple[np.ndarray, np.ndarray, float, Optional[float], Optional[float]]] = None
         self._face_job_cond = threading.Condition()
+        from canvas_app.security.onboarding import StrangerWatch
+        self.stranger = StrangerWatch()           # new face -> offer the one-minute setup
+        from canvas_app.security.face_id import FaceAdapter
+        self.face_adapter = FaceAdapter()         # Face ID follows slow changes in appearance
 
         # gaze
         self.gaze_model = None
@@ -207,6 +219,17 @@ class Runtime:
         from canvas_app.recording.recorder import ClipRecorder
         self.recorder = ClipRecorder()
 
+        # assistant: open conversation + speaking up on its own (canvas_app/assistant/)
+        from canvas_app.assistant.chat import Assistant
+        from canvas_app.assistant.proactive import ProactiveMonitor
+        self.assistant = Assistant(self._llm, self._facts, self.emit, self._answer, name=self.opts.assistant_name)
+        self.proactive = ProactiveMonitor()
+        self._proactive_next = 0.0
+        self._proactive_id = 0
+        self._focus_state: Tuple[Optional[str], float] = (None, 0.0)
+        self._tts_on = False
+        self._wake_until = -math.inf              # "Hey Nova" heard: listening for the request
+
     # ------------------------------------------------------------------ events / logging
     def emit(self, type_: str, **payload: Any) -> None:
         ev = {"type": type_, "t": time.time(), **payload}
@@ -218,7 +241,7 @@ class Runtime:
                 self.events.put_nowait(ev)
             except queue.Empty:
                 pass
-        if self.eventlog is not None and type_ not in ("calibration_dot",):
+        if self.eventlog is not None and type_ not in ("calibration_dot", "partial"):
             try:
                 self.eventlog.log(type_, **payload)
             except Exception:  # noqa: BLE001 - logging must never break the demo
@@ -236,6 +259,7 @@ class Runtime:
         self._pf("intent_gate", "ok", self.intent.mode)
         self._pf("weights", "ok", "learned (trial data)" if self.learned_weights else "rule: base x input quality")
         if self.opts.camera:
+            self._spawn(self._power_watch, "power")
             self._spawn(self._load_vision_and_run, "perception")
         else:
             self._pf("camera", "off", "camera disabled")
@@ -243,6 +267,17 @@ class Runtime:
             self._spawn(self._load_speech, "speech-load")
         else:
             self._pf("speech", "off", "speech disabled")
+
+    def _power_watch(self, interval_s: float = 15.0) -> None:
+        from canvas_app.common.power import power_preflight
+        last = None
+        while True:
+            now = power_preflight()
+            if now != last:
+                self._pf("power", *now)
+                last = now
+            if self._stop.wait(interval_s):
+                return
 
     def _spawn(self, fn: Callable[[], None], name: str) -> None:
         th = threading.Thread(target=self._guard(fn, name), name=name, daemon=True)
@@ -275,9 +310,11 @@ class Runtime:
     def _load_speech(self) -> None:
         from canvas_app.speech.service import SpeechService
         self._pf("speech", "loading", "Whisper, Vosk and the local LLM")
-        svc = SpeechService(COMMANDS, vocabulary(), self.targets, self.work.context_text,
+        svc = SpeechService(COMMANDS, vocabulary() + [self.opts.assistant_name.lower()], self.targets,
+                            self.work.context_text,
                             lambda: self.pending is not None, use_whisper=self.opts.use_whisper,
-                            use_llm=self.opts.use_llm, whisper_model=self.opts.whisper_model)
+                            use_llm=self.opts.use_llm, whisper_model=self.opts.whisper_model,
+                            wake_name=self.opts.assistant_name)
         svc.load(lambda k, v: self._pf(k, "ok" if v.startswith("ok") else "warn", v))
         svc.start()
         self.speech = svc
@@ -285,6 +322,8 @@ class Runtime:
                  svc.status.get("microphone", ""))
         self._pf("speech", "ok", "listening")
         self._spawn(self._speech_pump, "speech-pump")
+        if svc.live is not None:
+            self._spawn(self._live_pump, "speech-live-pump")
 
     def _speech_pump(self) -> None:
         while not self._stop.is_set():
@@ -299,6 +338,19 @@ class Runtime:
                     self.emit("asr", **tr)
             except queue.Empty:
                 pass
+
+    def _live_pump(self) -> None:
+        """Live words while the user speaks (UI captions) and the wake word, without waiting
+        for the end of the utterance."""
+        while not self._stop.is_set():
+            try:
+                ev = self.speech.live_events.get(timeout=0.2)
+            except queue.Empty:
+                continue
+            if ev["kind"] == "partial":
+                self.emit("partial", text=ev["text"])
+            elif ev["kind"] == "wake":
+                self._inputs.put(("wake", {"text": ev["text"], "source": "voice"}))
 
     def _load_vision_and_run(self) -> None:
         from canvas_app.common.camera import Camera
@@ -322,6 +374,8 @@ class Runtime:
         self.hold, self.wave = HoldDetector(), WaveDetector()
         if self.opts.face_id:
             self._spawn(self._face_loop, "face-id")
+        if getattr(self.camera, "threaded", False):
+            self._spawn(self._preview_loop, "video-preview")
         self._perception_loop()
 
     def _load_gesture_model(self, name: Optional[str] = None) -> None:
@@ -342,6 +396,8 @@ class Runtime:
         try:
             self.recognizer = GestureRecognizer(name)
             self._pf("gesture_model", "ok", f"{name} (tau={self.recognizer.tau:.2f})")
+            if self.user.id != "guest":                # signed in before the model finished loading
+                self._load_user_gestures(self.user.id)
         except Exception as exc:  # noqa: BLE001
             self.recognizer = None
             self._pf("gesture_model", "warn", f"{name}: {exc}")
@@ -371,15 +427,25 @@ class Runtime:
     # ------------------------------------------------------------------ perception
     def _perception_loop(self) -> None:
         from canvas_app.perception.gaze import pursuit_dot  # noqa: F401  (used by calibration)
+        import concurrent.futures as cf
         frames, t_fps = 0, time.perf_counter()
         x0, y0, x1, y1 = TRACKING.cursor_region
+        # face and MediaPipe's canned gestures run alongside the hand tracker (each model is only
+        # ever used from one thread at a time); the live video is sent by _preview_loop at the
+        # camera's own frame rate, so a slow frame here never makes the picture stutter
+        pool = cf.ThreadPoolExecutor(max_workers=2, thread_name_prefix="perception")
+        separate_preview = getattr(self.camera, "threaded", False)
+        canned_on = self.canned is not None and self.canned.available
         while not self._stop.is_set():
             pkt = self.camera.read()
             if pkt is None:
                 continue
             frame, t, _ = pkt
+            f_face = pool.submit(self.face.process, frame, t)
+            f_canned = pool.submit(self.canned.process, frame, t) if canned_on else None
             hands = self.hands.process(frame, t)
-            yaw, pitch = self.face.process(frame, t)
+            self._overlay_hands = [(h.landmarks[:, :2].copy(), h.handedness.lower()) for h in hands]
+            yaw, pitch = f_face.result()
             raw_yaw, raw_pitch = self.face.raw_yaw, self.face.raw_pitch
             face_ok = self.face.detected
             gaze = self._update_gaze(raw_yaw, raw_pitch, t)
@@ -399,8 +465,8 @@ class Runtime:
                                                               "model", ev.times, ev.wrist, ev.hand_scale)))
                 self.gesture_probs = {s: {c: round(float(v), 3) for c, v in zip(self.recognizer.classes, p)}
                                       for s, p in self.recognizer.last_probs.items() if p is not None}
-            if self.canned is not None and self.canned.available:
-                res = self.canned.process(frame, t)
+            if f_canned is not None:
+                res = f_canned.result()
                 self.canned_view = {s: {"label": r.label, "score": round(r.score, 2)} for s, r in res.items()}
                 if not self.recorder.recording:
                     for ev in self.hold.update(res, t):
@@ -415,7 +481,8 @@ class Runtime:
             take = self.recorder.feed(hands, t)
             if take is not None:
                 self.emit("take", ok=take.ok, message=take.message, label=take.label, hand=take.hand,
-                          saved=len(take.saved), missing=round(take.missing_fraction, 3), preview=take.preview)
+                          saved=len(take.saved), missing=round(take.missing_fraction, 3), preview=take.preview,
+                          feedback=self._take_feedback(take))
             self._calibration_step(t, raw_yaw, raw_pitch, gaze)
             if self.opts.face_id and face_ok and self.face.landmarks is not None:
                 with self._face_job_cond:
@@ -436,21 +503,33 @@ class Runtime:
                                                  self.face.blendshapes.get("eyeBlinkRight", 0)), 2)
                               if face_ok else None}
             frames += 1
-            if frames % 2 == 0:
-                self._publish_jpeg(frame, hands)
+            if not separate_preview:
+                self._publish_jpeg(frame, self._overlay_hands)
             if t - t_fps >= 1.0:
                 self.fps, frames, t_fps = frames / (t - t_fps), 0, t
+        pool.shutdown(wait=False)
+
+    def _preview_loop(self) -> None:
+        """Live video for the UI at the camera's full frame rate, with the latest hand skeleton."""
+        last = -1
+        while not self._stop.is_set():
+            pkt = self.camera.latest(last, timeout=0.5)
+            if pkt is None:
+                continue
+            frame, _, last = pkt
+            self._publish_jpeg(frame, self._overlay_hands)
 
     def _publish_jpeg(self, frame: np.ndarray, hands) -> None:
+        """hands: [(landmarks (21, 2) as 0..1 fractions, "left" | "right"), ...]"""
         import cv2
         img = frame
         if self.opts.overlay and hands:
             from canvas_app.perception.hands import HAND_CONNECTIONS
             img = frame.copy()
             h, w = img.shape[:2]
-            for hs in hands:
-                pts = (hs.landmarks[:, :2] * [w, h]).astype(int)
-                col = (255, 200, 90) if hs.handedness.lower() == "right" else (120, 220, 255)
+            for lm, side in hands:
+                pts = (lm * [w, h]).astype(int)
+                col = (255, 200, 90) if side == "right" else (120, 220, 255)
                 for a, b in HAND_CONNECTIONS:
                     cv2.line(img, tuple(pts[a]), tuple(pts[b]), col, 2, cv2.LINE_AA)
                 for p in pts:
@@ -587,11 +666,35 @@ class Runtime:
         need = 2 if uid != "guest" else 6          # switching to guest needs longer evidence
         if self._cand_count >= need and uid != self.user.id:
             self._set_user(self.store.profiles.get(uid, GUEST), res.score)
+        if res.user is not None and res.user == self.user.id and self.faceid is not None:
+            self._maybe_adapt_face(res.user, emb, res.score, t)
+        busy = (self.enroll is not None or self.calib is not None or self.recorder.recording
+                or self.liveness is not None)
+        offer = self.stranger.observe(emb, res.user is not None, t, busy=busy)
+        if offer is not None:
+            self.emit("new_face", **offer)
+
+    def _maybe_adapt_face(self, uid: str, emb: np.ndarray, score: float, t: float) -> None:
+        """Slow Face ID adaptation (beard, haircut): see security/face_id.py FaceAdapter."""
+        from canvas_app.security.face_id import ADAPT_MAX_SAMPLES
+        anchors = self.store.anchors.get(uid)
+        if anchors is None:
+            return
+        adaptive = self.store.adaptive.get(uid, np.zeros((0, anchors.shape[1]), np.float32))
+        try:
+            if self.face_adapter.consider(uid, emb, anchors, adaptive, self.store.faces,
+                                          self.faceid.last_quality[0], self.user_live, t):
+                self.store.add_face_sample(uid, emb, score, ADAPT_MAX_SAMPLES)
+                self.emit("face_adapted", user=uid, score=round(score, 3),
+                          samples=int(len(self.store.adaptive.get(uid, ()))))
+        except Exception:  # noqa: BLE001 - adaptation is optional; recognition carries on
+            log.exception("face adaptation failed")
 
     def _set_user(self, profile: Profile, score: float = 0.0) -> None:
         prev = self.user.id
         self.user, self.user_live = profile, False
         self.liveness = None
+        self.assistant.reset()                       # a new person: a new conversation
         if profile.id != "guest":
             self.store.touch(profile.id)
             self.load_user_gaze(profile.id)
@@ -608,10 +711,51 @@ class Runtime:
                 self.recognizer.set_prototypes(None)
         self.emit("user", previous=prev, **self.user_view(), score=round(score, 3))
 
+    def _take_feedback(self, take) -> Dict[str, Any]:
+        """What the live recogniser makes of a just-recorded take (instant feedback in the setup)."""
+        from canvas_app.security.onboarding import take_feedback
+        if not take.ok or take.label == "none" or not take.saved:
+            return {}
+        rec = self.recognizer
+        if rec is None:
+            return take_feedback(take.label, None, model_ready=False)
+        try:
+            from canvas_app.learning.dataset import RawClip
+            from canvas_app.learning.live_eval import replay
+            z = np.load(take.saved[0], allow_pickle=False)
+            raw = RawClip(np.asarray(z["landmarks"], np.float64)[..., :2], np.asarray(z["timestamps"], np.float64),
+                          str(z["handedness"]), take.label, float(z["aspect"]))
+            got = replay(rec, raw)
+            rec.reset()                            # live tracking starts clean after the take
+            return take_feedback(take.label, got, model_ready=True)
+        except Exception:  # noqa: BLE001 - feedback is a nicety, never an error
+            log.exception("take feedback failed")
+            return take_feedback(take.label, None, model_ready=False)
+
+    def _protos_stale(self, user_id: str, path: Path) -> bool:
+        """Prototypes are embeddings of ONE model: rebuild after retraining or after new takes."""
+        from canvas_app.recording.recorder import CLIP_DIR
+        clips = list((CLIP_DIR / user_id).rglob("*.npz"))
+        if not clips:
+            return False
+        if not path.is_file():
+            return True
+        built = path.stat().st_mtime
+        model = getattr(self.recognizer, "model_path", None)
+        newest_clip = max(p.stat().st_mtime for p in clips)
+        return newest_clip > built or (model is not None and model.is_file() and model.stat().st_mtime > built)
+
     def _load_user_gestures(self, user_id: str) -> None:
         if self.recognizer is None:
             return
         path = self.store.path(user_id, "gesture_protos.npz")
+        try:
+            if self._protos_stale(user_id, path):
+                from canvas_app.learning.enrollment import enroll_from_clips
+                info = enroll_from_clips(self.recognizer, user_id, path)
+                self.emit("gestures_personalised", user=user_id, classes=info["classes"])
+        except Exception:  # noqa: BLE001 - too few takes yet, or unreadable clips: model alone still works
+            log.info("personal gesture prototypes not rebuilt for %s", user_id, exc_info=True)
         if path.is_file():
             from canvas_app.learning.enrollment import Prototypes
             try:
@@ -711,6 +855,106 @@ class Runtime:
         """Touch / mouse fallback from the UI: executes directly (still checks operator rules)."""
         self._inputs.put(("ui", {"action": "command", "command": command, "target": target}))
 
+    def ui_wake(self) -> None:
+        """Tap on the assistant's orb: listen for a request, as if its name had been said."""
+        self._inputs.put(("wake", {"source": "tap"}))
+
+    def set_speaking(self, on: bool) -> None:
+        """The UI's text-to-speech is playing: the mic must not treat it as a command."""
+        self._tts_on = bool(on)
+        if self.speech is not None:
+            self.speech.set_speaking(on)
+
+    def set_proactive(self, on: bool, announce: bool = True) -> None:
+        """'Be quiet' / 'you can talk again' (voice, or the UI switch). Safety alerts always stay on."""
+        self.proactive.muted = not on
+        if announce:
+            self._say("Okay, I'll speak up again when something needs you." if on else
+                      "Okay, I'll stay quiet unless something is unsafe.", topic="mute")
+
+    def _say(self, text: str, topic: str = "info", priority: int = 0,
+             suggestion: Optional[Candidate] = None) -> None:
+        """Something the assistant says on its own (the UI shows and speaks it)."""
+        self._proactive_id += 1
+        self.emit("assistant", id=f"p{self._proactive_id}", kind="proactive", state="done", text=text,
+                  sentence=text, topic=topic, priority=priority,
+                  suggestion=None if suggestion is None else {
+                      "command": suggestion.command, "target": suggestion.target,
+                      "target_name": PARTS[suggestion.target].name if suggestion.target in PARTS else None})
+
+    # ------------------------------------------------------------------ assistant helpers
+    def _llm(self):
+        und = getattr(self.speech, "understanding", None) if self.speech is not None else None
+        return getattr(und, "llm", None)
+
+    def _facts(self) -> str:
+        from canvas_app.assistant.chat import facts_text
+        st = self.work.state()
+        text = facts_text(self.work.context_text(), st["sensors"], {p: PARTS[p].name for p in PARTS},
+                          st["history"], (self.user.name, getattr(self.user, "role", "guest")),
+                          self._focus_state[0])
+        # part cards of the parts that matter now (faults, selected, under the finger/gaze)
+        ids = [f["part"] for f in st["faults"]] + [p for p in (st["selected"], self._focus_state[0]) if p]
+        cards = [f"{PARTS[p].name}: part number {PARTS[p].part_number}, status {st['status'][p]}"
+                 for p in dict.fromkeys(ids) if p in PARTS]
+        changed = [f"{PARTS[p].name} {s}" for p, s in st["status"].items() if s != "ok" and p not in ids]
+        return (text + "\nPart cards: " + "; ".join(cards) + "."
+                + (f"\nOther parts not OK: {', '.join(changed)}." if changed else "")
+                + "\nEvery other part is OK. Procedure steps per fault, in order: "
+                + " | ".join(f"{PARTS[f['part']].name}: " + "; ".join(
+                    s["text"] + (f" ({s['spec']})" if s.get("spec") else "")
+                    + (f" [warning: {s['warning']}]" if s.get("warning") else "")
+                    + (f" [tools: {', '.join(TOOL_NAMES.get(t, t) for t in s['tools'])}]" if s.get("tools") else "")
+                    for s in f["steps"])
+                    for f in st["faults"]))
+
+    def _addressed(self, text: str, now: float) -> bool:
+        """Small talk only reaches the assistant when meant for it: its name was said, or the user
+        faces the screen with the system on (people chatting with each other are left alone)."""
+        from canvas_app.assistant.chat import is_addressed
+        if is_addressed(text, self.opts.assistant_name):
+            return True
+        if not self.toggle.on or len(text.split()) < 2:
+            return False
+        if not self.opts.camera:
+            return True                              # typed / no camera: nothing to judge by
+        smp = self._sample_at(now)
+        return bool(smp and smp.face and smp.yaw is not None and abs(smp.yaw) <= 25.0)
+
+    def _focus_part(self, now: float) -> Tuple[Optional[str], float]:
+        """The part under the pointing finger (else the gaze) right now, and for how long."""
+        pid = None
+        smp = self.history[-1] if self.history else None
+        if smp is not None and now - smp.t < 0.5:
+            pt = (smp.pointer if smp.pointing else None) or smp.gaze
+            if pt is not None:
+                best = min(self.targets(), key=lambda t: (t.x - pt[0]) ** 2 + (t.y - pt[1]) ** 2, default=None)
+                if best is not None and math.hypot(best.x - pt[0], best.y - pt[1]) <= max(1.5 * best.r, 0.04):
+                    pid = best.id
+        if pid != self._focus_state[0]:
+            self._focus_state = (pid, now)
+        return pid, (now - self._focus_state[1]) if pid else 0.0
+
+    def _proactive_step(self, now: float) -> None:
+        if not self.opts.proactive or self.mode != "demo":
+            return
+        from canvas_app.assistant.proactive import ProactiveContext
+        focus, dwell = self._focus_part(now)
+        busy = (self.enroll is not None or self.calib is not None or self.recorder.recording
+                or self.liveness is not None or self.pending is not None or self.episode is not None
+                or self.assistant.answering or self._tts_on or bool(self.speech and self.speech.listening))
+        ctx = ProactiveContext(self.work.state(), {p: PARTS[p].name for p in PARTS}, self.user.id, self.user.name,
+                               bool(self.face_view.get("present")), self.toggle.on, busy, focus, dwell)
+        n = self.proactive.check(now, ctx)
+        if n is None:
+            return
+        cand = Candidate(*n.suggestion) if n.suggestion else None
+        self._say(n.text, n.kind, n.priority, cand)
+        if cand is not None:                         # "yes" / thumbs up runs it (normal rules apply)
+            dec = Decision("confirm", "suggestion", None, None, [], {}, {}, 0, 0, 0, 0, now)
+            self.pending = Pending("suggest", dec, [cand], now, now + self.opts.suggestion_timeout_s)
+            self.emit("pending", state="open", **self.pending.as_dict())
+
     def set_toggle(self, on: bool) -> None:
         self.toggle.set(on, source="ui")
         self.emit("toggle", on=self.toggle.on, source="ui")
@@ -743,10 +987,18 @@ class Runtime:
         if self.pending is not None and now > self.pending.expires:
             self.emit("pending", state="expired", **self.pending.as_dict())
             self.pending = None
+        if now >= self._proactive_next:
+            self._proactive_next = now + 1.0
+            try:
+                self._proactive_step(now)
+            except Exception:  # noqa: BLE001 - suggestions are optional, the loop must go on
+                log.exception("proactive check failed")
 
     def _handle(self, kind: str, item: Any, now: float) -> None:
         if kind == "speech":
             self._on_speech(item, now)
+        elif kind == "wake":
+            self._on_wake(item.get("source", "voice"), now)
         elif kind == "gesture":
             self._on_gesture(item, now)
         elif kind == "ui":
@@ -761,10 +1013,31 @@ class Runtime:
         self.emit("transcript", **self.last_transcript)
         if not s.text or s.intent == "empty":
             return
+        self.proactive.note_activity(now)
+        from canvas_app.speech.live import only_wake_phrase, wake_word_in
+        if s.source == "wake" or only_wake_phrase(s.text, self.opts.assistant_name):
+            self._on_wake("voice", now)              # just "Hey Nova": wait for the request
+            return
+        called = wake_word_in(s.text, self.opts.assistant_name)
+        if called and now >= self._wake_until:
+            self._on_wake("voice", now)              # the live captions missed the name: wake now
+        awake = called or now < self._wake_until
+        self._wake_until = -math.inf                 # one request per call, like a phone assistant
+        if self.assistant.answering:
+            self.assistant.cancel()                  # the user talks over the answer: stop it
         if self.pending is not None and self._resolve_with_speech(s, now):
             return
+        from canvas_app.assistant.chat import quiet_request
+        quiet = quiet_request(s.text)
+        if quiet is not None and not s.command_probs:
+            self.set_proactive(not quiet)
+            return
         if s.intent == "question":
-            self.emit("assistant", text=s.reply or self._answer(s.text), question=s.text)
+            self.assistant.ask(s.text, self.user.name)
+            return
+        if s.intent == "other" and not s.command_probs and not s.target_probs:
+            if awake or self._addressed(s.text, now):         # open conversation: small talk, anything
+                self.assistant.ask(s.text, self.user.name)
             return
         if s.intent in ("confirm", "cancel", "choice"):
             if s.intent == "cancel":
@@ -783,24 +1056,45 @@ class Runtime:
             self._decide(ep, now)
         self.episode = Episode(now, now + self.opts.speech_wait_s, speech=s, speech_t=now)
 
+    WAKE_WINDOW_S = 8.0
+
+    def _on_wake(self, source: str, now: float) -> None:
+        """The assistant was called by name ("Hey Nova"). Like a phone assistant: stop talking,
+        switch the system on if it was off (G_toggle, same as a wave) and listen for the request."""
+        fresh = now >= self._wake_until
+        self._wake_until = now + self.WAKE_WINDOW_S
+        self.proactive.note_activity(now)
+        if self.assistant.answering:
+            self.assistant.cancel()
+        if not self.toggle.on:
+            self.toggle.set(True, now, source=source)
+            self.emit("toggle", on=True, source=source)
+        if fresh:
+            self.emit("wake", source=source, name=self.opts.assistant_name, window_s=self.WAKE_WINDOW_S)
+
     def _answer(self, question: str) -> str:
+        """Fallback answer when the language model is unavailable (never leave a question hanging)."""
         step = self.work.current_step()
-        return (f"Current step: {step['text']}" + (f", spec {step['spec']}." if step.get("spec") else ".")) \
-            if step else "All repair steps are complete."
+        return ("I can't give a full answer right now. " +
+                ((f"The current step is: {step['text']}" + (f", spec {step['spec']}." if step.get("spec") else "."))
+                 if step else "All repair steps are complete."))
 
     def _on_gesture(self, g: GestureInput, now: float) -> None:
         self.emit("gesture", label=g.label, conf=round(g.conf, 3), hand=g.hand, source=g.source)
+        self.proactive.note_activity(now)
         if g.label == "wave":
             y = float(np.mean([w[1] for w in g.wrist])) if g.wrist else 0.3
             if self.toggle.on_wave(now, y, True, g.conf, min_conf=0.6):
                 self.emit("toggle", on=self.toggle.on, source="wave")
             return
         if g.label in ("thumbs_up", "thumbs_down"):
-            if self.pending is not None and self.pending.kind == "confirm":
+            if self.pending is not None and self.pending.kind in ("confirm", "suggest"):
                 self._resolve_confirm(g.label == "thumbs_up", f"thumbs {'up' if g.label == 'thumbs_up' else 'down'}")
             return
         if g.label not in GESTURE_TO_COMMAND:
             return
+        if self.pending is not None and self.pending.kind == "suggest":
+            self._drop_suggestion()                  # the user moved on: their gesture wins
         if self.pending is not None:
             return                                   # finish the open question first
         ep = self.episode
@@ -814,6 +1108,7 @@ class Runtime:
         self.episode = Episode(now, now + self.opts.gesture_wait_s, gesture=g)
 
     def _on_ui(self, item: Dict[str, Any], now: float) -> None:
+        self.proactive.note_activity(now)
         a = item.get("action")
         if a == "command":
             cmd, tgt = item.get("command"), item.get("target")
@@ -840,6 +1135,12 @@ class Runtime:
         if s.intent == "cancel":
             self._cancel_pending("voice")
             return True
+        if p.kind == "suggest":
+            if s.intent == "confirm":
+                self._resolve_confirm(True, "voice")
+                return True
+            self._drop_suggestion()                  # said something else: handle that instead
+            return False
         if p.kind == "confirm":
             if s.intent == "confirm":
                 self._resolve_confirm(True, "voice")
@@ -877,13 +1178,17 @@ class Runtime:
 
     def _resolve_confirm(self, yes: bool, how: str) -> None:
         p = self.pending
-        if p is None or p.kind != "confirm":
+        if p is None or p.kind not in ("confirm", "suggest"):
             return
         self.pending = None
         if not yes:
             self.emit("pending", state="cancelled", how=how, **p.as_dict())
             return
         cand = p.options[0]
+        if p.kind == "suggest":                      # accepted offer: still a normal command
+            self.emit("pending", state="confirmed", how=how, **p.as_dict())
+            self._run_candidate(cand, how, confirmed=False)
+            return
         if self.engine.commands[cand.command].operator_only and not self.operator_verified:
             self.emit("toast", level="warn", text="Sign-off needs the verified technician in front of the camera.")
             return
@@ -897,6 +1202,11 @@ class Runtime:
         self.pending = None
         self.emit("pending", state="chosen", how=how, index=index, **p.as_dict())
         self._run_candidate(p.options[index - 1], how, confirmed=False)
+
+    def _drop_suggestion(self) -> None:
+        if self.pending is not None and self.pending.kind == "suggest":
+            self.emit("pending", state="dropped", **self.pending.as_dict())
+            self.pending = None
 
     def _cancel_pending(self, how: str) -> None:
         if self.pending is not None:
@@ -1016,6 +1326,9 @@ class Runtime:
 
     def _execute(self, cand: Candidate, how: str) -> None:
         ok, msg = self.work.execute(cand.command, cand.target, self.user.name)
+        self.proactive.note_activity(time.perf_counter())
+        if ok and cand.command == "reset":
+            self.proactive.reset()
         self.emit("action", ok=ok, command=cand.command, target=cand.target,
                   target_name=PARTS[cand.target].name if cand.target in PARTS else None,
                   message=msg, how=how, user=self.user.name)
@@ -1047,12 +1360,19 @@ class Runtime:
                 "elapsed": round(time.perf_counter() - self.recorder.take.started, 2),
                 "duration": self.recorder.take.duration},
             "speech": {"listening": bool(self.speech and self.speech.listening),
+                       "processing": bool(self.speech and getattr(self.speech, "processing", False)),
+                       "awake": time.perf_counter() < self._wake_until,
                        "snr_db": None if not self.speech or self.speech.snr_db is None else round(self.speech.snr_db, 1),
+                       # live mic level 0..1 (-60 dBFS .. -10 dBFS): drives the voice animation
+                       "level": round(min(1.0, max(0.0, (getattr(getattr(self.speech, "hub", None), "level_db",
+                                                                 -120.0) + 60.0) / 50.0)), 3),
                        "ready": self.speech is not None},
             "episode": None if self.episode is None else {
                 "speech": self.episode.speech.text if self.episode.speech else None,
                 "gesture": self.episode.gesture.label if self.episode.gesture else None},
             "pending": None if self.pending is None else self.pending.as_dict(),
+            "assistant": {"name": self.opts.assistant_name, "answering": self.assistant.answering,
+                          "proactive": self.opts.proactive and not self.proactive.muted},
         }
 
 

@@ -122,6 +122,48 @@ def identify(embedding: np.ndarray, gallery: Dict[str, np.ndarray], threshold: f
     return MatchResult(best_user if ok else None, best, second, scores)
 
 
+# ------------------------------------------------------------------ slow adaptation (beard, haircut, glasses)
+ADAPT_MIN_SCORE = 0.55        # clearly this person (the accept threshold is 0.45)
+ADAPT_MIN_ANCHOR = 0.40       # still resembles the ORIGINAL enrolment: stops drifting to someone else
+ADAPT_MIN_LEAD = 0.10         # nobody else enrolled is close
+ADAPT_MIN_QUALITY = 0.6
+ADAPT_MAX_REDUNDANT = 0.92    # skip a sample almost identical to one already kept
+ADAPT_EVERY_S = 60.0
+ADAPT_MAX_SAMPLES = 10
+
+
+@dataclass
+class FaceAdapter:
+    """Keeps up to ADAPT_MAX_SAMPLES recent face samples per person, next to the enrolment.
+
+    The enrolment samples (anchors) are never changed. A new sample is added only when the
+    person is the verified, live user right now (liveness passed this session), the match is
+    clearly theirs, nobody else is close, the face still resembles the original enrolment,
+    the frame is good, and it adds something new. At most one per minute. So appearance can
+    change gradually (beard growing, new haircut) without re-enrolling, but a different person
+    can't be learned in: they would fail the anchor check and the liveness/verification gate.
+    """
+    last_add: Dict[str, float] = field(default_factory=dict)
+
+    def consider(self, user: str, emb: np.ndarray, anchors: np.ndarray, adaptive: np.ndarray,
+                 others: Dict[str, np.ndarray], quality: float, live: bool, t: float) -> bool:
+        if not live or quality < ADAPT_MIN_QUALITY or t - self.last_add.get(user, -1e9) < ADAPT_EVERY_S:
+            return False
+        gallery = np.concatenate([anchors, adaptive]) if len(adaptive) else anchors
+        res = identify(emb, {user: gallery, **{k: v for k, v in others.items() if k != user}})
+        if res.user != user or res.score < ADAPT_MIN_SCORE or res.score - res.second < ADAPT_MIN_LEAD:
+            return False
+        anchor_score = float(np.sort(anchors @ emb)[::-1][:3].mean()) if len(anchors) else 0.0
+        if anchor_score < ADAPT_MIN_ANCHOR:
+            return False
+        if len(adaptive) and float((adaptive @ emb).max()) > ADAPT_MAX_REDUNDANT:
+            return False
+        if float((anchors @ emb).max()) > ADAPT_MAX_REDUNDANT:
+            return False                          # looks exactly like enrolment: nothing to learn
+        self.last_add[user] = t
+        return True
+
+
 # ------------------------------------------------------------------ guided enrollment
 POSE_BINS = {               # (yaw offset, pitch offset) in degrees from the first, front-facing pose
     "front": (0, 0), "left": (-15, 0), "right": (15, 0), "up": (0, -12), "down": (0, 12),

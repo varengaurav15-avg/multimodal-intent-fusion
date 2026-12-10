@@ -243,10 +243,18 @@ class TrialRunner:
                                     "latency_s": round((d["decision"]["t"] - self._cue_t), 3) if d else None,
                                     "snr_db": rt.speech.snr_db if rt.speech else None,
                                     "noise_error": self.noise.error if self.noise else "",
+                                    # positions: offline re-scoring (baselines) needs them for friction
+                                    "targets": [{"id": t.id, "x": t.x, "y": t.y, "r": t.r} for t in targets],
                                     "result": d}
                 self.results.append(rec)
                 with (self.out_dir / "trials.jsonl").open("a", encoding="utf-8") as f:
                     f.write(json.dumps(rec, default=str) + "\n")
+                db = getattr(rt, "db", None)
+                if db is not None:
+                    try:
+                        db.add_trial(self.out_dir.name, self.cfg.participant, rec)
+                    except Exception:  # noqa: BLE001 - trials.jsonl above already has it
+                        pass
                 rt.emit("trial", state="result", index=tr.index, outcome=outcome, kind=kind,
                         best=best, goal=tr.goal)
                 self.current = None

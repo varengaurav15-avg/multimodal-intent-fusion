@@ -1,0 +1,188 @@
+/* ==========================================================================
+   TF-1 Service: design tokens + glass system
+   ========================================================================== */
+:root {
+  --font: "Geist Variable", ui-sans-serif, system-ui, sans-serif;
+  --mono: "Geist Mono Variable", ui-monospace, "SFMono-Regular", monospace;
+
+  --bg-0: #05070b;
+  --bg-1: #0a0e15;
+  --ink-1: rgba(244, 247, 252, 0.94);
+  --ink-2: rgba(226, 233, 245, 0.62);
+  --ink-3: rgba(214, 224, 240, 0.40);
+  --ink-4: rgba(214, 224, 240, 0.22);
+  --line: rgba(255, 255, 255, 0.075);
+  --line-strong: rgba(255, 255, 255, 0.14);
+
+  --accent: #8fd0ff;
+  --accent-2: #8b7bff;
+  --fault: #ff6a5c;
+  --warn: #ffb54a;
+  --ok: #4fe0a0;
+  --replaced: #5fe7d8;
+  --nova: #b49bff;
+
+  --glass: rgba(20, 25, 34, 0.46);
+  --glass-strong: rgba(18, 22, 30, 0.66);
+  --glass-hi: rgba(255, 255, 255, 0.055);
+  --blur: 30px;
+  --radius: 22px;
+  --radius-s: 14px;
+  --gap: 16px;
+  --edge: 20px;
+  --spring: cubic-bezier(0.32, 0.72, 0, 1);
+  --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+
+  --left-w: clamp(300px, 21vw, 380px);
+  --right-w: clamp(300px, 21vw, 380px);
+}
+
+* { box-sizing: border-box; margin: 0; padding: 0; }
+html, body, #root { height: 100%; width: 100%; overflow: hidden; }
+body {
+  background: var(--bg-0);
+  color: var(--ink-1);
+  font-family: var(--font);
+  font-size: 13.5px;
+  line-height: 1.45;
+  letter-spacing: -0.005em;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  font-feature-settings: "ss01", "cv11";
+  user-select: none;
+  cursor: default;
+}
+button { font: inherit; color: inherit; background: none; border: none; cursor: pointer; }
+input { font: inherit; color: inherit; }
+::selection { background: rgba(143, 208, 255, 0.3); }
+.mono { font-family: var(--mono); font-variant-numeric: tabular-nums; letter-spacing: -0.01em; }
+.num { font-variant-numeric: tabular-nums; }
+
+/* scrollbars inside panels */
+.scroll { overflow-y: auto; scrollbar-width: thin; scrollbar-color: rgba(255,255,255,0.12) transparent; }
+.scroll::-webkit-scrollbar { width: 6px; }
+.scroll::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, 0.12); border-radius: 3px; }
+
+/* --------------------------------------------------------------------------
+   Glass
+   -------------------------------------------------------------------------- */
+.glass {
+  position: relative;
+  background:
+    linear-gradient(180deg, rgba(255, 255, 255, 0.06) 0%, rgba(255, 255, 255, 0.015) 38%, rgba(255, 255, 255, 0) 100%),
+    var(--glass);
+  backdrop-filter: blur(var(--blur)) saturate(165%);
+  border-radius: var(--radius);
+  box-shadow:
+    inset 0 1px 0 0 rgba(255, 255, 255, 0.09),
+    inset 0 0 0 1px rgba(255, 255, 255, 0.055),
+    0 1px 2px rgba(0, 0, 0, 0.25),
+    0 24px 64px -12px rgba(0, 0, 0, 0.55);
+  isolation: isolate;
+}
+/* specular rim: a faint light along the top edge, like real glass */
+.glass::before {
+  content: "";
+  position: absolute; inset: 0;
+  border-radius: inherit;
+  padding: 1px;
+  background: linear-gradient(160deg, rgba(255,255,255,0.22), rgba(255,255,255,0.02) 30%, rgba(255,255,255,0) 60%, rgba(255,255,255,0.06));
+  -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  mask-composite: exclude;
+  pointer-events: none;
+  z-index: 1;
+}
+.glass.strong { background: linear-gradient(180deg, rgba(255,255,255,0.06), rgba(255,255,255,0) 40%), var(--glass-strong); }
+.glass.pill { border-radius: 999px; }
+
+.hairline { height: 1px; background: var(--line); margin: 0; border: 0; }
+
+/* --------------------------------------------------------------------------
+   Type
+   -------------------------------------------------------------------------- */
+.eyebrow {
+  font-size: 10.5px; font-weight: 600; letter-spacing: 0.09em; text-transform: uppercase;
+  color: var(--ink-3);
+}
+.title { font-size: 15px; font-weight: 600; letter-spacing: -0.015em; color: var(--ink-1); }
+.title-l { font-size: 20px; font-weight: 600; letter-spacing: -0.025em; }
+.sub { color: var(--ink-2); font-size: 12.5px; }
+.tiny { font-size: 11px; color: var(--ink-3); }
+
+/* --------------------------------------------------------------------------
+   Chips, badges, buttons
+   -------------------------------------------------------------------------- */
+.chip {
+  display: inline-flex; align-items: center; gap: 6px;
+  height: 24px; padding: 0 10px; border-radius: 999px;
+  background: rgba(255, 255, 255, 0.055);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.07);
+  font-size: 11.5px; color: var(--ink-2); white-space: nowrap;
+}
+.chip.accent { color: var(--accent); background: rgba(143, 208, 255, 0.1); box-shadow: inset 0 0 0 1px rgba(143, 208, 255, 0.2); }
+.chip.fault { color: #ffb1a9; background: rgba(255, 106, 92, 0.12); box-shadow: inset 0 0 0 1px rgba(255, 106, 92, 0.25); }
+.chip.warn { color: #ffd59a; background: rgba(255, 181, 74, 0.12); box-shadow: inset 0 0 0 1px rgba(255, 181, 74, 0.24); }
+.chip.ok { color: #9ff0c9; background: rgba(79, 224, 160, 0.11); box-shadow: inset 0 0 0 1px rgba(79, 224, 160, 0.22); }
+.chip.nova { color: #d6c9ff; background: rgba(180, 155, 255, 0.12); box-shadow: inset 0 0 0 1px rgba(180, 155, 255, 0.24); }
+
+.dot { width: 7px; height: 7px; border-radius: 50%; background: currentColor; flex: none; }
+.dot.live { box-shadow: 0 0 0 0 currentColor; animation: ping 2s var(--ease-out) infinite; }
+@keyframes ping {
+  0% { box-shadow: 0 0 0 0 color-mix(in srgb, currentColor 55%, transparent); }
+  80%, 100% { box-shadow: 0 0 0 8px transparent; }
+}
+
+.btn {
+  display: inline-flex; align-items: center; justify-content: center; gap: 8px;
+  height: 40px; padding: 0 18px; border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.09), inset 0 1px 0 rgba(255,255,255,0.08);
+  font-size: 13.5px; font-weight: 550; color: var(--ink-1);
+  transition: transform 0.35s var(--spring), background 0.25s, box-shadow 0.25s;
+}
+.btn:hover { background: rgba(255, 255, 255, 0.12); }
+.btn:active { transform: scale(0.96); }
+.btn.primary {
+  background: linear-gradient(180deg, #f4f8ff, #d9e6f7);
+  color: #0a0f18; box-shadow: 0 8px 24px -8px rgba(143, 208, 255, 0.55), inset 0 1px 0 #fff;
+}
+.btn.primary:hover { background: linear-gradient(180deg, #ffffff, #e4eefb); }
+.btn.ghost { background: transparent; box-shadow: none; color: var(--ink-2); }
+.btn.ghost:hover { color: var(--ink-1); background: rgba(255,255,255,0.06); }
+.btn.danger { color: #ffcbc5; background: rgba(255, 106, 92, 0.14); box-shadow: inset 0 0 0 1px rgba(255, 106, 92, 0.3); }
+.btn.lg { height: 48px; padding: 0 24px; font-size: 15px; }
+.icon-btn {
+  width: 34px; height: 34px; border-radius: 50%;
+  display: grid; place-items: center; color: var(--ink-2);
+  background: rgba(255, 255, 255, 0.05);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.07);
+  transition: transform 0.35s var(--spring), color 0.2s, background 0.2s;
+}
+.icon-btn:hover { color: var(--ink-1); background: rgba(255, 255, 255, 0.1); }
+.icon-btn:active { transform: scale(0.92); }
+
+/* segmented control */
+.seg {
+  display: flex; padding: 3px; gap: 2px; border-radius: 12px;
+  background: rgba(0, 0, 0, 0.28); box-shadow: inset 0 0 0 1px rgba(255,255,255,0.05);
+}
+.seg button {
+  position: relative; flex: 1; height: 28px; border-radius: 9px; font-size: 12px; font-weight: 550;
+  color: var(--ink-3); transition: color 0.2s;
+}
+.seg button.on { color: var(--ink-1); }
+.seg .seg-bg {
+  position: absolute; inset: 0; border-radius: 9px; z-index: -1;
+  background: rgba(255,255,255,0.1); box-shadow: inset 0 1px 0 rgba(255,255,255,0.08), 0 2px 8px rgba(0,0,0,0.3);
+}
+
+/* progress */
+.bar { height: 4px; border-radius: 2px; background: rgba(255, 255, 255, 0.07); overflow: hidden; }
+.bar > i { display: block; height: 100%; border-radius: inherit; background: var(--accent); transition: width 0.6s var(--ease-out); }
+
+/* keyboard hint */
+kbd {
+  font-family: var(--mono); font-size: 10.5px; padding: 1px 6px; border-radius: 5px;
+  background: rgba(255,255,255,0.07); box-shadow: inset 0 -1px 0 rgba(255,255,255,0.08); color: var(--ink-2);
+}

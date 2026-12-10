@@ -161,3 +161,51 @@ def test_snapshot_is_json_safe(tmp_path, monkeypatch):
     rt = make_rt(tmp_path, monkeypatch)
     json.dumps(rt.snapshot())
     json.dumps(rt.work.state())
+
+
+def test_every_step_lists_known_tools():
+    from canvas_app.maintenance.scenario import TOOL_IDS, WorkOrder, catalog
+    w = WorkOrder()
+    assert {t["id"] for t in catalog()["tools"]} == TOOL_IDS
+    for f in w.faults:
+        assert f.task_card
+        for step in f.procedure:
+            assert set(step["tools"]) <= TOOL_IDS
+
+
+def test_wake_word_switches_on_and_opens_a_request(tmp_path, monkeypatch):
+    from canvas_app.speech.live import only_wake_phrase, wake_word_in
+    assert wake_word_in("hey nova inspect") and wake_word_in("nova") and wake_word_in("okay nova")
+    assert not wake_word_in("i know what you mean") and not wake_word_in("tell the team nova is great")
+    assert only_wake_phrase("Hey Nova!") and not only_wake_phrase("hey nova next step")
+    rt = make_rt(tmp_path, monkeypatch)
+    rt.set_toggle(False)
+    drain(rt)
+    rt.inject_speech(speech("Hey Nova", intent="other"))           # system off: the call wakes it
+    ev = run(rt, 0.3)
+    assert kinds(ev, "wake") and rt.toggle.on
+    assert [e for e in kinds(ev, "toggle") if e["on"] and e["source"] == "voice"]
+    assert not kinds(ev, "assistant") and rt.snapshot()["speech"]["awake"]
+    rt.inject_speech(speech("tell me a joke", intent="other"))     # small talk right after the call
+    ev = run(rt, 0.3)
+    assert kinds(ev, "assistant") and not rt.snapshot()["speech"]["awake"]
+
+
+def test_live_wake_event_then_command_executes(tmp_path, monkeypatch):
+    rt = make_rt(tmp_path, monkeypatch)
+    rt.set_toggle(False)
+    rt._inputs.put(("wake", {"text": "hey nova", "source": "voice"}))    # from the live captions
+    run(rt, 0.1)
+    assert rt.toggle.on
+    rt.inject_speech(speech("hey nova inspect fan blade seven", {"inspect": 0.95}, {"blade_7": 0.97}))
+    ev = run(rt)
+    assert kinds(ev, "action") and kinds(ev, "action")[-1]["command"] == "inspect"
+    assert not kinds(ev, "wake")                                    # one wake per call
+
+
+def test_messages_to_the_browser_are_strict_json():
+    # a NaN (hand speed of a voice-only command) made JSON.parse drop whole decision events
+    import json
+    from canvas_app.server.app import dumps
+    out = json.loads(dumps({"intent": {"speed_mean": float("nan"), "ok": 1.5}, "v": [float("inf"), np.float32(2)]}))
+    assert out == {"intent": {"speed_mean": None, "ok": 1.5}, "v": [None, 2.0]}

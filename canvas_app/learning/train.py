@@ -13,12 +13,20 @@ and test on P. Inside each fold one training participant is held out as validati
      validation 'none' clips at or below --max-far (default 1%).
 Nothing from the test participant is used for any of these choices.
 
-Reported per fold and on average:
+Training uses each recording whole AND cut into live-length (1.0 s) windows, because the live
+recogniser only ever sees the last 1.0 s (dataset.window_crops; --no-crops turns this off for the
+ablation). Validation/calibration use the same mix.
+
+Reported per fold and on average (whole recorded clips of the test person):
   accuracy, macro_f1      plain classification (argmax), all 9 classes
   false_activation_rate   'none' clips that would have fired a command (conf >= tau)
   command_recall          gesture clips accepted AND correct (conf >= tau)
   wrong_command_rate      gesture clips accepted but WRONG (the dangerous error)
   ece                     calibration error of the confidence scores (lower is better)
+and replayed frame by frame through the live recogniser (learning/live_eval.py):
+  live_recall, live_wrong, live_miss, live_false_fire, live_score
+  personal_*              the same after the in-app quick setup (2 takes per gesture build the
+                          person's prototypes; scored on their remaining takes)
 """
 from __future__ import annotations
 
@@ -68,6 +76,7 @@ class TrainConfig:
     patience: int = 15
     max_far: float = 0.01
     seed: int = 0
+    crops: bool = True          # train on live-length windows as well as whole clips
 
 
 # ------------------------------------------------------------------ training
@@ -163,7 +172,7 @@ def choose_threshold(probs: np.ndarray, labels: np.ndarray, max_far: float) -> f
 
 
 # ------------------------------------------------------------------ metrics
-def metrics(probs: np.ndarray, labels: np.ndarray, tau: float) -> Dict[str, float]:
+def metrics(probs: np.ndarray, labels: np.ndarray, tau: float) -> Dict[str, object]:
     pred, conf = probs.argmax(1), probs.max(1)
     acc = float((pred == labels).mean())
     f1s = []
@@ -224,13 +233,14 @@ def lopo(name: str, clips: Sequence[Clip], cfg: TrainConfig, init: Optional[Path
     if len(users) < 3:
         raise SystemExit("Leave-one-person-out needs clips from at least 3 participants.")
     folds = []
-    all_probs, all_labels, all_tau = [], [], []
+    all_probs, all_labels = [], []
     for i, test_user in enumerate(users):
         rest = [u for u in users if u != test_user]
         val_user = rest[i % len(rest)]
-        train = [c for c in clips if c.user not in (test_user, val_user)] + list(extra)
+        train = [c for c in clips if c.user not in (test_user, val_user) and (cfg.crops or not c.crop)]
+        train += list(extra)
         val = [c for c in clips if c.user == val_user]
-        test = [c for c in clips if c.user == test_user]
+        test = [c for c in clips if c.user == test_user and not c.crop]
         print(f"  fold {i + 1}/{len(users)}: test={test_user} val={val_user} train={len(train)} clips")
         t0 = time.time()
         model = train_model(name, train, val, cfg, init=init, verbose=False)
@@ -238,21 +248,49 @@ def lopo(name: str, clips: Sequence[Clip], cfg: TrainConfig, init: Optional[Path
         probs = _probs(model, test, temperature)
         labels = np.array([c.label for c in test])
         m = metrics(probs, labels, tau)
+        m.update(live_scores(model, test, temperature, tau))
         m.update(test_user=test_user, val_user=val_user, temperature=temperature, tau=tau,
                  train_seconds=round(time.time() - t0, 1))
         folds.append(m)
         all_probs.append(probs)
         all_labels.append(labels)
-        print(f"    acc {m['accuracy']:.3f}  F1 {m['macro_f1']:.3f}  FAR {m['false_activation_rate']:.3f}  "
-              f"wrong {m['wrong_command_rate']:.3f}  recall {m['command_recall']:.3f}  tau {tau:.2f}")
+        print(f"    acc {m['accuracy']:.3f}  FAR {m['false_activation_rate']:.3f}  "
+              f"wrong {m['wrong_command_rate']:.3f}  | live: recall {m.get('live_recall', float('nan')):.3f}  "
+              f"wrong {m.get('live_wrong', float('nan')):.3f}  false fire {m.get('live_false_fire', float('nan')):.3f}  "
+              f"| after setup: recall {m.get('personal_live_recall', float('nan')):.3f}  tau {tau:.2f}")
     keys = ["accuracy", "macro_f1", "false_activation_rate", "command_recall", "wrong_command_rate", "ece"]
-    mean = {k: float(np.nanmean([f[k] for f in folds])) for k in keys}
-    std = {k: float(np.nanstd([f[k] for f in folds])) for k in keys}
+    keys += [k for k in LIVE_KEYS if any(k in f for f in folds)]
+    mean = {k: float(np.nanmean([f.get(k, np.nan) for f in folds])) for k in keys}
+    std = {k: float(np.nanstd([f.get(k, np.nan) for f in folds])) for k in keys}
     pooled_p, pooled_y = np.concatenate(all_probs), np.concatenate(all_labels)
     return {"model": name, "parameters": count_parameters(build_model(name, NUM_CLASSES)),
             "pretrained_from": str(init) if init else None, "extra_clips": len(extra), "config": cfg.__dict__,
             "mean": mean, "std": std, "folds": folds,
             "confusion_pooled": confusion(pooled_p, pooled_y), "classes": ALL_CLASSES}
+
+
+LIVE_KEYS = ["live_recall", "live_wrong", "live_miss", "live_false_fire", "live_score",
+             "personal_live_recall", "personal_live_wrong", "personal_live_false_fire", "personal_live_score"]
+
+
+def live_scores(model: GestureModel, test: Sequence[Clip], temperature: float, tau: float) -> Dict:
+    """Replay the test person's takes through the live recogniser, without and with quick setup."""
+    from canvas_app.learning import live_eval
+    from canvas_app.learning.recognizer import GestureRecognizer
+    raws = [c.raw for c in test if c.raw is not None]
+    if not raws:
+        return {}
+    batch = live_eval.torch_batch_runner(model)
+    rec = GestureRecognizer.from_runner(live_eval.single_runner(batch), ALL_CLASSES, temperature, tau)
+    out = dict(live_eval.live_metrics(rec, raws, batch))
+    setup, rest = live_eval.personal_split(test)
+    protos = live_eval.prototypes_from(rec, setup) if setup else None
+    rest_raws = [c.raw for c in rest if c.raw is not None]
+    if protos is not None and rest_raws:
+        rec.set_prototypes(protos)
+        pm = live_eval.live_metrics(rec, rest_raws, batch)
+        out.update({f"personal_{k}": v for k, v in pm.items()})
+    return out
 
 
 # ------------------------------------------------------------------ final model + export
@@ -284,19 +322,25 @@ def train_final(name: str, clips: Sequence[Clip], cfg: TrainConfig, out_dir: Pat
                 init: Optional[Path] = None, extra: Sequence[Clip] = ()) -> Dict:
     users = sorted({c.user for c in clips})
     val_user = users[-1]
-    train = [c for c in clips if c.user != val_user] + list(extra)
+    train = [c for c in clips if c.user != val_user and (cfg.crops or not c.crop)] + list(extra)
     val = [c for c in clips if c.user == val_user]
     print(f"  final model: train on {len(users) - 1} users, calibrate on {val_user}")
     model = train_model(name, train, val, cfg, init=init)
     temperature, tau = calibrate(model, val, cfg.max_far)
+    return save_model(name, model, temperature, tau, out_dir, {
+        "trained_users": users, "calibration_user": val_user, "max_far": cfg.max_far,
+        "extra_clips": len(extra), "crops": cfg.crops, "pretrained_from": str(init) if init else None})
+
+
+def save_model(name: str, model: GestureModel, temperature: float, tau: float, out_dir: Path,
+               info: Dict) -> Dict:
+    """Write <name>.pt, <name>.onnx and <name>.json (what the live recogniser loads)."""
     out_dir.mkdir(parents=True, exist_ok=True)
     torch.save({k: v.cpu() for k, v in model.state_dict().items()}, out_dir / f"{name}.pt")
     export_onnx(model, out_dir / f"{name}.onnx")
     meta = {"model": name, "classes": ALL_CLASSES, "temperature": temperature, "tau": tau,
-            "input_shape": [T_FRAMES, N_JOINTS, N_CHANNELS], "trained_users": users,
-            "calibration_user": val_user, "max_far": cfg.max_far, "extra_clips": len(extra),
-            "pretrained_from": str(init) if init else None, "device": str(DEVICE),
-            "created": time.strftime("%Y-%m-%d %H:%M:%S")}
+            "input_shape": [T_FRAMES, N_JOINTS, N_CHANNELS]} | info | {
+            "device": str(DEVICE), "created": time.strftime("%Y-%m-%d %H:%M:%S")}
     (out_dir / f"{name}.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
     print(f"  saved {out_dir / (name + '.onnx')}  (temperature {temperature:.2f}, tau {tau:.2f})")
     return meta
@@ -314,13 +358,17 @@ def cap_per_class(clips: Sequence[Clip], cap: int, seed: int = 0) -> List[Clip]:
 
 def print_table(results: List[Dict]) -> None:
     print("\nLeave-one-person-out results (mean ± std over participants)")
-    print(f"{'model':<12}{'params':>8}  {'acc':>12}  {'macro F1':>12}  {'false act.':>12}  "
-          f"{'wrong cmd':>12}  {'recall':>12}")
+    print("  whole clips: acc, false act., wrong cmd | live replay: recall, wrong, false fire | "
+          "live recall after 2-take setup")
+    print(f"{'model':<22}{'acc':>12}{'false act.':>12}{'wrong cmd':>12}{'live rec.':>12}{'live wrong':>12}"
+          f"{'live f.fire':>12}{'setup rec.':>12}")
     for r in results:
         m, s = r["mean"], r["std"]
-        cell = lambda k: f"{m[k]:.3f}±{s[k]:.3f}"  # noqa: E731
-        print(f"{r['model']:<12}{r['parameters']:>8}  {cell('accuracy'):>12}  {cell('macro_f1'):>12}  "
-              f"{cell('false_activation_rate'):>12}  {cell('wrong_command_rate'):>12}  {cell('command_recall'):>12}")
+        cell = lambda k: f"{m[k]:.3f}±{s[k]:.2f}" if k in m else "-"  # noqa: E731
+        label = r["model"] + r.get("recipe", {}).get("tag", "")
+        print(f"{label:<22}{cell('accuracy'):>12}{cell('false_activation_rate'):>12}"
+              f"{cell('wrong_command_rate'):>12}{cell('live_recall'):>12}{cell('live_wrong'):>12}"
+              f"{cell('live_false_fire'):>12}{cell('personal_live_recall'):>12}")
 
 
 def main(argv: Optional[List[str]] = None) -> None:
@@ -340,17 +388,21 @@ def main(argv: Optional[List[str]] = None) -> None:
                    help="extra clips added to TRAINING only (e.g. data/clips_jester/train)")
     p.add_argument("--extra-cap", type=int, default=1500, help="max extra clips per class")
     p.add_argument("--tag", default="", help="suffix for result files (ablations)")
+    p.add_argument("--no-crops", action="store_true",
+                   help="train on whole clips only (ablation; default adds live-length 1.0 s windows)")
     a = p.parse_args(argv)
     if a.threads:
         torch.set_num_threads(a.threads)
 
-    clips, skipped = load_clips(a.data)
+    # crops are always loaded (validation/calibration should look like live input); --no-crops
+    # only removes them from TRAINING. Raw landmarks are kept for the live replay scoring.
+    clips, skipped = load_clips(a.data, crops=True, keep_raw=not a.final)
     print(summary(clips))
     if skipped:
         print(f"Skipped {len(skipped)} files, e.g. {skipped[0]}")
     if not clips:
         raise SystemExit(f"No clips found under {a.data}")
-    cfg = TrainConfig(epochs=a.epochs, max_far=a.max_far, seed=a.seed)
+    cfg = TrainConfig(epochs=a.epochs, max_far=a.max_far, seed=a.seed, crops=not a.no_crops)
     extra: List[Clip] = []
     if a.extra:
         extra = cap_per_class(load_clips(a.extra)[0], a.extra_cap, a.seed)
@@ -367,6 +419,10 @@ def main(argv: Optional[List[str]] = None) -> None:
         r = lopo(name, clips, cfg, init, extra)
         a.results.mkdir(parents=True, exist_ok=True)
         tag = a.tag or (("_pretrained" if init else "") + ("_extra" if extra else ""))
+        # everything select_best needs to re-train this exact recipe as the final model
+        r["recipe"] = {"tag": tag, "init": str(a.init) if a.init else None,
+                       "extra": str(a.extra) if a.extra else None, "extra_cap": a.extra_cap,
+                       "crops": cfg.crops, "epochs": a.epochs}
         (a.results / f"{name}{tag}_lopo.json").write_text(json.dumps(r, indent=2), encoding="utf-8")
         results.append(r)
     if results:
@@ -375,3 +431,5 @@ def main(argv: Optional[List[str]] = None) -> None:
 
 if __name__ == "__main__":
     main()
+    from canvas_app.common.process import exit_after_gpu_run
+    exit_after_gpu_run()

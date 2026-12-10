@@ -116,7 +116,9 @@ class ScoringEngine:
                    ) -> Tuple[List[Candidate], List[str], List[str]]:
         cfg = self.cfg
         valid_cmds = set(self.commands)
-        valid_tgts = {t.id for t in targets if t.selectable}
+        # Every known part can be NAMED, even one hidden behind another in the 3-D view; `selectable`
+        # (on screen and unoccluded) only limits pointing and gaze, which evidence.py already applies.
+        valid_tgts = {t.id for t in targets}
         cmd_votes: Dict[str, float] = {}
         tgt_votes: Dict[str, float] = {}
         for ev in evidence.values():

@@ -18,7 +18,7 @@ import json
 from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Deque, Dict, List, Optional, Tuple
+from typing import Callable, Deque, Dict, List, Optional, Tuple
 
 import numpy as np
 import onnxruntime as ort
@@ -26,7 +26,7 @@ import onnxruntime as ort
 from canvas_app.common.config import TRACKING
 from canvas_app.common.packet import HandState
 from canvas_app.common.vocabulary import HANDS, NON_COMMAND
-from canvas_app.learning.features import make_features
+from canvas_app.learning.features import LIVE_MIN_FRAMES, LIVE_WINDOW_S, make_features
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
@@ -44,26 +44,50 @@ class GestureEvent:
 
 
 class GestureRecognizer:
-    def __init__(self, name: str = "cnn", model_dir: Optional[Path] = None, window_s: float = 1.0,
-                 min_frames: int = 12, confirm_frames: int = 3, tau: Optional[float] = None) -> None:
+    def __init__(self, name: str = "cnn", model_dir: Optional[Path] = None, window_s: float = LIVE_WINDOW_S,
+                 min_frames: int = LIVE_MIN_FRAMES, confirm_frames: int = 3, tau: Optional[float] = None) -> None:
         model_dir = Path(model_dir or PROJECT_ROOT / "models" / "gesture")
         self.meta = json.loads((model_dir / f"{name}.json").read_text(encoding="utf-8"))
         opts = ort.SessionOptions()
         opts.intra_op_num_threads = 1          # tiny model: one thread avoids contention with MediaPipe
         opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-        self.session = ort.InferenceSession(str(model_dir / f"{name}.onnx"), opts,
-                                            providers=["CPUExecutionProvider"])
-        self.classes: List[str] = self.meta["classes"]
+        self.model_path: Optional[Path] = model_dir / f"{name}.onnx"
+        self.session = ort.InferenceSession(str(self.model_path), opts, providers=["CPUExecutionProvider"])
+        self.runner:Optional[Callable[[np.ndarray], Tuple[np.ndarray, Optional[np.ndarray]]]] = None
+        self._setup(self.meta["classes"], float(self.meta["temperature"]),
+                    float(self.meta["tau"] if tau is None else tau), window_s, min_frames, confirm_frames)
+
+    @classmethod
+    def from_runner(cls, runner: Callable[[np.ndarray], Tuple[np.ndarray, Optional[np.ndarray]]],
+                    classes: List[str], temperature: float, tau: float, aspect: Optional[float] = None,
+                    window_s: float = LIVE_WINDOW_S, min_frames: int = LIVE_MIN_FRAMES,
+                    confirm_frames: int = 3) -> "GestureRecognizer":
+        """Same live logic driven by an in-memory model: runner(features) -> (logits, embedding).
+        Used by training to score models the way the live system will actually run them."""
+        self = cls.__new__(cls)
+        self.meta, self.session, self.runner, self.model_path = {}, None, runner, None
+        self._setup(classes, temperature, tau, window_s, min_frames, confirm_frames)
+        if aspect is not None:
+            self.aspect = aspect
+        return self
+
+    def _setup(self, classes: List[str], temperature: float, tau: float, window_s: float,
+               min_frames: int, confirm_frames: int) -> None:
+        self.classes = list(classes)
         self.none_idx = self.classes.index(NON_COMMAND)
-        self.temperature = float(self.meta["temperature"])
-        self.tau = float(self.meta["tau"] if tau is None else tau)
+        self.temperature = temperature
+        self.tau = tau
         self.window_s, self.min_frames, self.confirm = window_s, min_frames, confirm_frames
         self.aspect = TRACKING.camera_width / TRACKING.camera_height
+        self.prototypes = None          # user enrollment (learning/enrollment.py)
+        self.reset()
+
+    def reset(self) -> None:
+        """Forget all hand history (keeps the model, thresholds and prototypes)."""
         self.buffers: Dict[str, Deque[Tuple[float, np.ndarray]]] = {h: deque() for h in HANDS}
         self.streak: Dict[str, Tuple[int, int]] = {h: (-1, 0) for h in HANDS}   # (class, count)
         self.refractory: Dict[str, bool] = {h: False for h in HANDS}
         self.last_probs: Dict[str, Optional[np.ndarray]] = {h: None for h in HANDS}
-        self.prototypes = None          # user enrollment (learning/enrollment.py)
         self.last_embedding: Dict[str, Optional[np.ndarray]] = {h: None for h in HANDS}
 
     def set_prototypes(self, prototypes) -> None:
@@ -71,9 +95,13 @@ class GestureRecognizer:
         self.prototypes = prototypes
 
     def _run(self, feats: np.ndarray):
-        outs = self.session.run(None, {"x": feats[None].astype(np.float32)})
-        logits = outs[0][0] / self.temperature
-        emb = outs[1][0] if len(outs) > 1 else None
+        if self.runner is not None:
+            logits, emb = self.runner(feats)
+            logits = np.asarray(logits, np.float64) / self.temperature
+        else:
+            outs = self.session.run(None, {"x": feats[None].astype(np.float32)})
+            logits = outs[0][0] / self.temperature
+            emb = outs[1][0] if len(outs) > 1 else None
         e = np.exp(logits - logits.max())
         return e / e.sum(), emb
 

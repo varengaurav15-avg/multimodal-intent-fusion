@@ -29,6 +29,10 @@ N_CHANNELS = 5
 WRIST, MIDDLE_MCP = 0, 9
 DEFAULT_ASPECT = 640 / 480
 MAX_MISSING_FRACTION = 0.5
+# What the live recogniser looks at (learning/recognizer.py). Training adds crops of this length
+# and scores models through the same logic, so training and the live system see the same input.
+LIVE_WINDOW_S = 1.0
+LIVE_MIN_FRAMES = 12
 
 
 def fill_missing(points: np.ndarray) -> Optional[np.ndarray]:

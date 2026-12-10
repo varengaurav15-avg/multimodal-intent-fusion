@@ -53,6 +53,31 @@ class Transcript:
     model: str = ""
 
 
+# Whisper's typical output on room noise / breathing (seen live: "you", "uh", "the there").
+FILLER_HALLUCINATIONS = {
+    "you", "uh", "um", "hmm", "mm", "ah", "oh", "the", "so", "okay", "bye", "thank you", "thanks",
+    "thank you very much", "thanks for watching", "thank you for watching", "please subscribe",
+}
+MIN_WORD_CONF = 0.35          # live noise hallucinations scored 0.01-0.15
+MIN_FILLER_CONF = 0.6
+MAX_NO_SPEECH = 0.8
+
+
+def hallucination_reason(tr: "Transcript") -> Optional[str]:
+    """Why a Whisper transcript looks like noise rather than speech, or None if it looks real."""
+    if tr.no_speech_prob >= MAX_NO_SPEECH:
+        return f"no_speech {tr.no_speech_prob:.2f}"
+    if tr.words and tr.confidence < MIN_WORD_CONF:
+        return f"low confidence {tr.confidence:.2f}"
+    norm = " ".join("".join(ch for ch in tr.text.lower() if ch.isalnum() or ch.isspace()).split())
+    if norm in FILLER_HALLUCINATIONS and tr.confidence < MIN_FILLER_CONF:
+        return f"filler '{norm}' {tr.confidence:.2f}"
+    toks = norm.split()
+    if len(toks) >= 6 and len(set(toks)) / len(toks) <= 0.35:      # "the there the there the there ..."
+        return "repetition loop"
+    return None
+
+
 class WhisperASR:
     def __init__(self, model: str = "large-v3-turbo", device: str = "auto",
                  compute_type: Optional[str] = None, language: str = "en") -> None:

@@ -25,7 +25,22 @@ def open_camera(
     system = platform.system()
 
     if system == "Windows":
-        cap = cv2.VideoCapture(index, cv2.CAP_DSHOW)
+        # Media Foundation first: on the demo laptop DirectShow delivers only ~16 fps
+        # (raw YUY2) while MSMF gives the full 30 fps. DirectShow stays as the fallback.
+        for backend in (cv2.CAP_MSMF, cv2.CAP_DSHOW):
+            cap = cv2.VideoCapture(index, backend)
+            if cap.isOpened():
+                cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
+                cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
+                cap.set(cv2.CAP_PROP_FPS, fps)
+                ok, _ = cap.read()
+                if ok:
+                    return cap
+            cap.release()
+        raise RuntimeError(
+            "Could not open the camera. Check Windows Settings > Privacy > Camera "
+            "and close other apps using it."
+        )
     elif system == "Darwin":
         cap = cv2.VideoCapture(index, cv2.CAP_AVFOUNDATION)
     else:
@@ -153,6 +168,20 @@ class Camera:
 
             self._last_returned_index = packet[2]
             return packet
+
+    def latest(self, after_index: int, timeout: float = 0.5) -> Optional[FramePacket]:
+        """Threaded mode: the newest frame with index > after_index, for a second consumer
+        (the live video preview). Does not affect what read() returns."""
+        if not self.threaded:
+            return None
+        with self._condition:
+            self._condition.wait_for(
+                lambda: self._released or (self._latest is not None and self._latest[2] > after_index),
+                timeout=timeout,
+            )
+            if self._released or self._latest is None or self._latest[2] <= after_index:
+                return None
+            return self._latest
 
     def release(self) -> None:
         """Stop capture and release camera resources."""

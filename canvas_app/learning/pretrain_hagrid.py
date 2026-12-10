@@ -156,3 +156,5 @@ def main(argv: Optional[List[str]] = None) -> None:
 
 if __name__ == "__main__":
     main()
+    from canvas_app.common.process import exit_after_gpu_run
+    exit_after_gpu_run()

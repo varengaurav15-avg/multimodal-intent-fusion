@@ -35,11 +35,12 @@ COMMANDS: List[CommandSpec] = [
     CommandSpec("explode", needs_target=False, description="exploded view: separate the engine sections",
                 synonyms=("exploded view", "open up", "separate", "expand", "take apart view")),
     CommandSpec("assemble", needs_target=False, description="put the sections back together (normal view)",
-                synonyms=("collapse", "put back together", "close up", "normal view", "reassemble")),
+                synonyms=("collapse", "put back together", "back together", "close up", "normal view",
+                          "reassemble")),
     CommandSpec("next_step", needs_target=False, description="go to the next step of the repair procedure",
                 synonyms=("next step", "next", "continue", "move on")),
     CommandSpec("previous_step", needs_target=False, description="go back one step in the procedure",
-                synonyms=("previous step", "previous", "step back", "last step")),
+                synonyms=("previous step", "previous", "step back", "last step", "go back")),
     CommandSpec("complete", needs_target=False, destructive=True, operator_only=True,
                 description="sign off the current repair as complete (needs the verified technician)",
                 synonyms=("sign off", "mark complete", "job done", "complete the repair", "finish repair")),
@@ -83,8 +84,10 @@ def _parts() -> List[Part]:
                          ("HP compressor stage 2", "hpc_2", 1.3), ("HP compressor stage 3", "hpc_3", 1.45),
                          ("Combustor", "combustor", 1.75), ("HP turbine", "hpt", 2.05),
                          ("LP turbine", "lpt", 2.3), ("Exhaust cone", "exhaust", 2.65)):
+        short = name.lower().replace("stage ", "")
+        spoken = short.replace("hp ", "high pressure ").replace("lp ", "low pressure ")   # how people say it
         p.append(Part(pid, name, "core", f"TF1-{pid.upper()[:3]}-{500 + int(z * 100)}",
-                      tuple(w for w in (name.lower().replace("stage ", ""),) if w != name.lower()), {"z": z},
+                      tuple(dict.fromkeys(w for w in (short, spoken) if w != name.lower())), {"z": z},
                       pid not in ("combustor",)))
     for i in range(1, N_EGT + 1):
         p.append(Part(f"egt_{i}", f"EGT probe {i}", "sensors", f"TF1-EG-{40 + i}",
@@ -101,38 +104,84 @@ def _parts() -> List[Part]:
 
 
 @dataclass
+class Tool:
+    id: str
+    name: str
+    kind: str                     # tool | ppe | spare | consumable
+    spec: str
+    location: str                 # tool-crib bin
+    qty: int = 1
+    calibrated: str = ""          # calibration due date (calibrated tools only)
+
+
+# Fictional tool crib for the demo. Each procedure step lists the tool ids it needs.
+TOOLS: List[Tool] = [
+    Tool("borescope", "Video borescope", "tool", "6 mm probe, 360° tip articulation", "A-01"),
+    Tool("ir_thermometer", "IR thermometer", "tool", "-50 to 900 °C", "A-02"),
+    Tool("multimeter", "Digital multimeter", "tool", "Thermocouple mode, type K", "A-03", calibrated="2027-03"),
+    Tool("fan_lock", "Fan rotor lock", "tool", "TF1-T-110", "B-01"),
+    Tool("blade_extractor", "Fan blade extractor", "tool", "TF1-T-210", "B-02"),
+    Tool("torque_wrench", "Torque wrench 5-60 Nm", "tool", "±2 %, 3/8 in drive", "B-03", calibrated="2027-01"),
+    Tool("socket_set", "Socket set 8-19 mm", "tool", "6-point, 3/8 in drive", "B-04"),
+    Tool("probe_socket", "EGT probe socket", "tool", "TF1-T-340", "B-05"),
+    Tool("gloves", "Cut-resistant gloves", "ppe", "Cut level F", "C-01", qty=4),
+    Tool("safety_glasses", "Safety glasses", "ppe", "Impact rated", "C-02", qty=6),
+    Tool("torque_seal", "Torque seal marker", "consumable", "Orange", "D-01", qty=3),
+    Tool("anti_seize", "High-temperature anti-seize", "consumable", "Nickel, 1100 °C", "D-02"),
+    Tool("spare_blade", "Fan blade (spare)", "spare", "P/N TF1-FB-707", "S-01", qty=2),
+    Tool("spare_probe", "EGT probe (spare)", "spare", "P/N TF1-EG-42", "S-02", qty=3),
+]
+TOOL_IDS = {t.id for t in TOOLS}
+
+
+@dataclass
 class Fault:
     part: str
     title: str
     severity: str                 # "high" | "medium" | "low"
     finding: str
-    procedure: List[Dict[str, str]]   # steps: {"text", "command", "part", "spec"?, "warning"?}
+    procedure: List[Dict[str, object]]   # steps: {"text", "command", "part", "spec"?, "warning"?, "tools"}
+    task_card: str = ""                  # fictional task-card number shown in the manual panel
 
 
 def _faults() -> List[Fault]:
     return [
         Fault("blade_7", "Cracked fan blade", "high",
               "Borescope: ~4 mm crack near the root of fan blade 7.",
-              [{"text": "Inspect fan blade 7 and confirm the crack", "command": "inspect", "part": "blade_7"},
+              [{"text": "Inspect fan blade 7 and confirm the crack", "command": "inspect", "part": "blade_7",
+                "tools": ["borescope", "safety_glasses"]},
                {"text": "Remove fan blade 7", "command": "remove", "part": "blade_7",
-                "warning": "Fan must be locked. Wear cut-resistant gloves."},
-               {"text": "Install new fan blade (P/N TF1-FB-707)", "command": "replace", "part": "blade_7"},
-               {"text": "Torque blade retainer", "command": "tighten", "part": "blade_7", "spec": "25 Nm"},
-               {"text": "Sign off the repair", "command": "complete", "part": "blade_7"}]),
+                "warning": "Fan must be locked. Wear cut-resistant gloves.",
+                "tools": ["fan_lock", "blade_extractor", "gloves"]},
+               {"text": "Install new fan blade (P/N TF1-FB-707)", "command": "replace", "part": "blade_7",
+                "tools": ["spare_blade", "gloves"]},
+               {"text": "Torque blade retainer", "command": "tighten", "part": "blade_7", "spec": "25 Nm",
+                "tools": ["torque_wrench", "socket_set"]},
+               {"text": "Sign off the repair", "command": "complete", "part": "blade_7", "tools": []}],
+              "TC 72-21-07"),
         Fault("bolt_4", "Loose fan case bolt", "medium",
               "Torque check: fan case bolt 4 below spec, torque stripe broken.",
-              [{"text": "Inspect fan case bolt 4", "command": "inspect", "part": "bolt_4"},
-               {"text": "Tighten fan case bolt 4", "command": "tighten", "part": "bolt_4", "spec": "32 Nm"},
-               {"text": "Mark the new torque stripe", "command": "mark", "part": "bolt_4"},
-               {"text": "Sign off the repair", "command": "complete", "part": "bolt_4"}]),
+              [{"text": "Inspect fan case bolt 4", "command": "inspect", "part": "bolt_4",
+                "tools": ["safety_glasses"]},
+               {"text": "Tighten fan case bolt 4", "command": "tighten", "part": "bolt_4", "spec": "32 Nm",
+                "tools": ["torque_wrench", "socket_set"]},
+               {"text": "Mark the new torque stripe", "command": "mark", "part": "bolt_4",
+                "tools": ["torque_seal"]},
+               {"text": "Sign off the repair", "command": "complete", "part": "bolt_4", "tools": []}],
+              "TC 72-23-04"),
         Fault("egt_2", "EGT probe reading high", "high",
               "EGT probe 2 reads ~85 °C above the other probes.",
-              [{"text": "Inspect EGT probe 2 readings", "command": "inspect", "part": "egt_2"},
+              [{"text": "Inspect EGT probe 2 readings", "command": "inspect", "part": "egt_2",
+                "tools": ["multimeter"]},
                {"text": "Remove EGT probe 2", "command": "remove", "part": "egt_2",
-                "warning": "Let the engine cool below 50 °C first."},
-               {"text": "Install new EGT probe (P/N TF1-EG-42)", "command": "replace", "part": "egt_2"},
-               {"text": "Torque probe to spec", "command": "tighten", "part": "egt_2", "spec": "18 Nm"},
-               {"text": "Sign off the repair", "command": "complete", "part": "egt_2"}]),
+                "warning": "Let the engine cool below 50 °C first.",
+                "tools": ["ir_thermometer", "probe_socket", "gloves"]},
+               {"text": "Install new EGT probe (P/N TF1-EG-42)", "command": "replace", "part": "egt_2",
+                "tools": ["spare_probe", "anti_seize"]},
+               {"text": "Torque probe to spec", "command": "tighten", "part": "egt_2", "spec": "18 Nm",
+                "tools": ["torque_wrench", "probe_socket"]},
+               {"text": "Sign off the repair", "command": "complete", "part": "egt_2", "tools": []}],
+              "TC 77-21-02"),
     ]
 
 
@@ -146,7 +195,8 @@ def catalog() -> Dict[str, object]:
             "commands": [{"name": c.name, "needs_target": c.needs_target, "destructive": c.destructive,
                           "operator_only": c.operator_only, "description": c.description,
                           "synonyms": list(c.synonyms)} for c in COMMANDS],
-            "gesture_to_command": GESTURE_TO_COMMAND}
+            "gesture_to_command": GESTURE_TO_COMMAND,
+            "tools": [asdict(t) for t in TOOLS]}
 
 
 def vocabulary() -> List[str]:
@@ -349,7 +399,8 @@ class WorkOrder:
         for f in self.faults:
             i = self.step[f.part]
             faults.append({"part": f.part, "name": PARTS[f.part].name, "title": f.title, "severity": f.severity,
-                           "finding": f.finding, "step": i, "steps": f.procedure, "done": i >= len(f.procedure)})
+                           "finding": f.finding, "step": i, "steps": f.procedure, "done": i >= len(f.procedure),
+                           "task_card": f.task_card})
         sensors = {pid: self.sensors.read(pid, self.status[pid]) for pid, p in PARTS.items() if p.sensor}
         return {"id": self.id, "status": self.status, "faults": faults, "active": self.active_fault,
                 "current_step": self.current_step(), "exploded": self.exploded, "notes": self.notes,

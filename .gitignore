@@ -34,3 +34,11 @@ tools/git_check.bat
 tools/publish_repo.bat
 tools/publish_check.bat
 web/node_modules/
+web/dist/
+*.tsbuildinfo
+
+# Browser-test screenshots (contain the camera feed: a face) and their logs
+.playwright-mcp/
+
+# Personal Claude Code notes (never commit)
+CLAUDE.local.md

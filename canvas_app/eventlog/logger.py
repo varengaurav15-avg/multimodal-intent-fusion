@@ -34,7 +34,10 @@ def _jsonable(o: Any) -> Any:
 
 
 class EventLog:
-    def __init__(self, directory: Optional[Path] = None, session: Optional[str] = None) -> None:
+    """Writes each event to the database (core/db.py, table `events`) AND to logs/session_<id>.jsonl.
+    The jsonl copy is the backup: plain text, readable even if the database is lost."""
+
+    def __init__(self, directory: Optional[Path] = None, session: Optional[str] = None, db=None) -> None:
         self.dir = Path(directory or PROJECT_ROOT / "logs")
         self.dir.mkdir(parents=True, exist_ok=True)
         self.session = session or time.strftime("%Y%m%d_%H%M%S")
@@ -42,16 +45,30 @@ class EventLog:
         self._lock = threading.Lock()
         self._fh = open(self.path, "a", encoding="utf-8")
         self.count = 0
+        self.db = db
+        if db is not None:
+            try:
+                db.start_session(self.session)
+            except Exception:  # noqa: BLE001 - the jsonl log still works
+                self.db = None
 
     def log(self, type_: str, **payload: Any) -> None:
-        rec = {"t": time.perf_counter(), "wall": time.strftime("%Y-%m-%d %H:%M:%S"), "type": type_}
+        t, wall = time.perf_counter(), time.strftime("%Y-%m-%d %H:%M:%S")
+        rec = {"t": t, "wall": wall, "type": type_}
         rec.update(payload)
         line = json.dumps(rec, default=_jsonable, ensure_ascii=False)
         with self._lock:
             self._fh.write(line + "\n")
             self._fh.flush()
             self.count += 1
+        if self.db is not None:
+            self.db.log_event(self.session, t, wall, type_, json.dumps(payload, default=_jsonable, ensure_ascii=False))
 
     def close(self) -> None:
         with self._lock:
             self._fh.close()
+        if self.db is not None:
+            try:
+                self.db.end_session(self.session)
+            except Exception:  # noqa: BLE001
+                pass
