@@ -22,7 +22,7 @@ imported below. Read it before starting any task.
 
 ## Commands (Windows, from the repo root)
 ```
-.venv\Scripts\python -m pytest -q tests                  # all tests (329)
+.venv\Scripts\python -m pytest -q tests                  # all tests (341)
 .venv\Scripts\python -m canvas_app.core.db                # what's in data/app.db (SQLite)
 .venv\Scripts\python -m canvas_app.learning.benchmark     # ONNX parity + CPU latency of the 4 models
 .venv\Scripts\python -m canvas_app.server.app             # live system on http://127.0.0.1:8765
@@ -39,7 +39,8 @@ imported below. Read it before starting any task.
 .venv\Scripts\python -m canvas_app.learning.stranger_eval models\gesture --clips data\clips_ipn\test data\clips_jester\val --pick-tau   # test on strangers
 .venv\Scripts\python -m canvas_app.learning.ensemble models\candidates\a_s0 models\candidates\a_s1 --out models\candidates\a_ens   # seed ensemble
 .venv\Scripts\python -m canvas_app.learning.train_open_hand       # two-hand grab: open-hand detector (HaGRIDv2)
-.venv\Scripts\python -m canvas_app.evaluation.grab_false_starts    # grab: accidental starts on IPN strangers
+.venv\Scripts\python -m canvas_app.evaluation.grab_false_starts [--two-hands]   # grab: accidental starts on IPN strangers
+tools\start_kiosk.bat                                           # demo: server + full-screen app window (docs\DEPLOY.md)
 .venv\Scripts\python -m canvas_app.learning.train_intent --model cnn
 .venv\Scripts\python -m canvas_app.learning.train_weights
 .venv\Scripts\python -m canvas_app.evaluation.trials_eval        # trial results + baselines -> results/trials

@@ -181,7 +181,8 @@
 .eq-head-right { display: flex; align-items: center; gap: 8px; }
 .eq-chev { color: var(--ink-3); transition: transform .35s var(--spring); }
 .eq.collapsed .eq-chev { transform: rotate(-90deg); }
-.eq-body { overflow: hidden auto; padding: 0 14px 14px; max-height: 56vh; scrollbar-width: none; }
+.eq-body { overflow: hidden auto; padding: 0 14px 14px; max-height: 56vh; scrollbar-width: none;
+  overscroll-behavior: contain; will-change: scroll-position; contain: content; }
 .formula {
   font-size: 12px; letter-spacing: -0.02em; padding: 10px 6px; border-radius: 14px; white-space: nowrap; overflow: hidden;
   background: rgba(0,0,0,0.28); box-shadow: inset 0 0 0 1px var(--line); display: flex; align-items: baseline; justify-content: center; gap: 3px;

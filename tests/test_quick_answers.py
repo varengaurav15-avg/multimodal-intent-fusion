@@ -145,3 +145,11 @@ def test_warming_the_web_connections_never_raises_and_stops_when_offline():
     http = Offline()
     WebTools(http=http, key="").warm()
     assert http.n == 1                   # offline: gives up after the first try
+
+
+def test_vague_orders_keep_the_full_prompt_and_engine_tools(tmp_path, monkeypatch):
+    rt = make_rt(tmp_path, monkeypatch)
+    for t in ("sort it out", "handle that for me", "take care of it", "carry on"):
+        assert not rt._is_general(t), t
+    for t in ("Who wrote Hamlet?", "how far is the moon", "tell me a joke", "hey nova, what's the capital of France"):
+        assert rt._is_general(t), t

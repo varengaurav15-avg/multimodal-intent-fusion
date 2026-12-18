@@ -84,6 +84,25 @@ def test_signed_in_user_is_kept_while_seen_a_little_worse(tmp_path, monkeypatch)
     assert rt.user.id == "guest"
 
 
+def test_relaxed_keep_only_shortly_after_a_full_match(tmp_path, monkeypatch):
+    """Security review 18 Dec: someone else scoring >= 0.30 must not inherit the session forever."""
+    from canvas_app.server.runtime import FACE_KEEP_WINDOW_S
+    rt = _face_rt(tmp_path, monkeypatch)
+    t = 1000.0
+    _identify_as(monkeypatch, "gaurav", 0.6)
+    for i in range(3):
+        rt._identify_step(np.zeros(4, np.float32), t + i * 0.2)
+    assert rt.user.id == "gaurav"
+    _identify_as(monkeypatch, None, 0.36)                         # weak, but within the window: kept
+    for i in range(30):
+        rt._identify_step(np.zeros(4, np.float32), t + 1 + i * 0.2)
+    assert rt.user.id == "gaurav"
+    later = t + FACE_KEEP_WINDOW_S + 5                            # no full match for longer than the window
+    for i in range(FACE_GUEST_FRAMES):
+        rt._identify_step(np.zeros(4, np.float32), later + i * 0.2)
+    assert rt.user.id == "guest"
+
+
 def test_face_check_is_never_inherited_and_sign_off_needs_a_full_match(tmp_path, monkeypatch):
     """Security review 13 Dec: the relaxed keep-score must not unlock privileged actions."""
     rt = _face_rt(tmp_path, monkeypatch)

@@ -227,13 +227,19 @@ class EnrollmentSession:
 class LivenessChallenge:
     steps: List[str]
     started: float
-    timeout_s: float = 6.0
+    # per step (18 Dec live: 12 s for both steps together ran out twice: the blink took 9 s, then the
+    # turn had to come back within 6 deg of where it started)
+    timeout_s: float = 8.0
     index: int = 0
     passed: bool = False
     failed: bool = False
     _blink_state: str = "open"
     _yaw0: Optional[float] = None
     _turned: bool = False
+    _step_started: Optional[float] = None
+
+    TURN_DEG = 12.0          # turned far enough
+    BACK_DEG = 9.0           # ... and back near the start
 
     @classmethod
     def random(cls, t: float) -> "LivenessChallenge":
@@ -252,14 +258,16 @@ class LivenessChallenge:
     def update(self, t: float, blendshapes: Dict[str, float], yaw: Optional[float], same_face: bool) -> None:
         if self.passed or self.failed:
             return
-        if t - self.started > self.timeout_s * len(self.steps) or not same_face:
+        if self._step_started is None:
+            self._step_started = self.started
+        if t - self._step_started > self.timeout_s or not same_face:
             self.failed = True
             return
         step = self.steps[self.index]
         done = False
         if step == "blink":
-            closed = min(blendshapes.get("eyeBlinkLeft", 0.0), blendshapes.get("eyeBlinkRight", 0.0)) > 0.55
-            opened = max(blendshapes.get("eyeBlinkLeft", 0.0), blendshapes.get("eyeBlinkRight", 0.0)) < 0.25
+            closed = min(blendshapes.get("eyeBlinkLeft", 0.0), blendshapes.get("eyeBlinkRight", 0.0)) > 0.45
+            opened = max(blendshapes.get("eyeBlinkLeft", 0.0), blendshapes.get("eyeBlinkRight", 0.0)) < 0.3
             if self._blink_state == "open" and closed:
                 self._blink_state = "closed"
             elif self._blink_state == "closed" and opened:
@@ -267,13 +275,14 @@ class LivenessChallenge:
         elif step == "turn" and yaw is not None:
             if self._yaw0 is None:
                 self._yaw0 = yaw
-            if abs(yaw - self._yaw0) > 15:
+            if abs(yaw - self._yaw0) > self.TURN_DEG:
                 self._turned = True
-            elif self._turned and abs(yaw - self._yaw0) < 6:
+            elif self._turned and abs(yaw - self._yaw0) < self.BACK_DEG:
                 done = True
         if done:
             self.index += 1
             self._blink_state, self._yaw0, self._turned = "open", None, False
+            self._step_started = t
             if self.index >= len(self.steps):
                 self.passed = True
 

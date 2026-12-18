@@ -75,10 +75,37 @@ class CursorMapper:
         b = cfg.cursor_beta if beta is None else beta
         self._fx = OneEuroFilter(mc, b)
         self._fy = OneEuroFilter(mc, b)
+        self.precision = True
+        self._raw: Optional[Tuple[float, float]] = None   # last absolute (smoothed) position
+        self._out: Optional[Tuple[float, float]] = None   # last cursor position given out
+        self._t: Optional[float] = None
 
     def reset(self) -> None:
         self._fx.reset()
         self._fy.reset()
+        self._raw = self._out = self._t = None
+
+    def _precise(self, cx: float, cy: float, t: float) -> Tuple[float, float]:
+        """Speed-dependent gain: slow movement = fine steps, fast = full movement and back onto the finger."""
+        cfg = TRACKING
+        if self._raw is None or self._out is None or self._t is None or not 0.0 < t - self._t <= 0.3:
+            self._raw, self._out, self._t = (cx, cy), (cx, cy), t      # new hand / after a gap: absolute
+            return cx, cy
+        dt = t - self._t
+        dx, dy = cx - self._raw[0], cy - self._raw[1]
+        speed = math.hypot(dx, dy) / dt
+        lo, hi, g0 = cfg.cursor_slow_speed, cfg.cursor_fast_speed, cfg.cursor_precision_gain
+        f = min(max((speed - lo) / max(hi - lo, 1e-6), 0.0), 1.0)      # 0 slow .. 1 fast
+        g = g0 + (1.0 - g0) * f
+        ox, oy = self._out[0] + g * dx, self._out[1] + g * dy
+        ox, oy = ox + 0.25 * f * (cx - ox), oy + 0.25 * f * (cy - oy)  # fast: back onto the finger
+        off = math.hypot(cx - ox, cy - oy)
+        if off > cfg.cursor_max_offset:                                 # never far from the finger
+            k = cfg.cursor_max_offset / off
+            ox, oy = cx - (cx - ox) * k, cy - (cy - oy) * k
+        ox, oy = min(max(ox, 0.0), 1.0), min(max(oy, 0.0), 1.0)
+        self._raw, self._out, self._t = (cx, cy), (ox, oy), t
+        return ox, oy
 
     def update(self, x: float, y: float, t: float) -> Tuple[float, float]:
         x0, y0, x1, y1 = self.region
@@ -87,6 +114,8 @@ class CursorMapper:
         if self.smooth:
             cx = self._fx(cx * self.REF, t) / self.REF
             cy = self._fy(cy * self.REF, t) / self.REF
+        if self.precision:
+            cx, cy = self._precise(cx, cy, t)
         return cx, cy
 
 

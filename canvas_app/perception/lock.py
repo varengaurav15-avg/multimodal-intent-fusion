@@ -17,6 +17,8 @@ from typing import Optional, Sequence, Tuple
 from canvas_app.fusion.types import Target
 
 DWELL_S = 0.6            # point this long at one part to lock it
+MOVE_FACTOR = 1.7        # ... and this many times as long to move an existing lock to another part (19 Dec:
+                         # aiming at fan blade 7, the lock jumped between blades 6 / 7 / 8 about 15 times)
 GRACE_S = 0.2            # a short jitter off the part does not restart the dwell
 RELEASE_S = 1.5          # point at empty space this long to let go
 
@@ -107,7 +109,10 @@ class PointLock:
         """The part being dwelled on (not yet locked) and how far along, 0..1: drives the UI ring."""
         if self._cand is None or self._cand == self.part:
             return None, 0.0
-        return self._cand, min(1.0, max(0.0, (t - self._cand_since) / self.dwell_s))
+        return self._cand, min(1.0, max(0.0, (t - self._cand_since) / self._need()))
+
+    def _need(self) -> float:
+        return self.dwell_s * (MOVE_FACTOR if self.part is not None else 1.0)
 
     def update(self, t: float, pointer: Optional[Tuple[float, float]], pointing: bool,
                targets: Sequence[Target]) -> Optional[str]:
@@ -132,7 +137,7 @@ class PointLock:
         if pid != self._cand:
             self._cand, self._cand_since = pid, t
         self._cand_seen = t
-        if pid != self.part and t - self._cand_since >= self.dwell_s:
+        if pid != self.part and t - self._cand_since >= self._need():
             self.part, self.t_locked = pid, t
             return "locked"
         return None

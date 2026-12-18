@@ -13,7 +13,7 @@ if errorlevel 1 (
 echo   Starting... loads Whisper and the camera (about 20-40 s).
 echo   The browser opens by itself. Close this window to stop.
 echo.
-start "" /b cmd /c "timeout /t 6 >nul & start "" http://127.0.0.1:8765"
+if not "%NO_BROWSER%"=="1" start "" /b cmd /c "timeout /t 6 >nul & start "" http://127.0.0.1:8765"
 set RESTARTS=0
 :run
 .venv\Scripts\python -X faulthandler -m canvas_app.server.app %* 2>> server_log.txt

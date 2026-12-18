@@ -96,7 +96,7 @@ setup (Face ID + two examples of each gesture) personalises gesture recognition.
 Score(c,p) = G_toggle · I_intent · [ Σ_k w̃_k(t) · P_k(c,p)  −  λ_c · F(p) ]     k ∈ {voice, gesture, gaze}
 P_k(c,p)   = P_k(c) × P_k(p | c)                         (c, p) = (command, part) candidate
 u_k        = w_k · r_k · exp(−(t_ref − t_k)² / 2σ_t²)     σ_t = 0.8 s, input dropped if r_k < 0.05
-w̃_k        = u_k / Σ_m u_m                               signal gate: Σ_k u_k ≥ 0.25, else "say that again"
+w̃_k        = u_k / Σ_m u_m                               signal gate: Σ_k u_k ≥ 0.225, else "say that again"
 F(p)       = 1 − exp(−Σ_j exp(−d_pj² / 2s²))             s = 2.5 · max(r): crowding friction
 ```
 
@@ -108,7 +108,7 @@ F(p)       = 1 − exp(−Σ_j exp(−d_pj² / 2s²))             s = 2.5 · max
 
 **Stage 2: which command, which part?**
 - Each input gives a probability over (command, part) candidates, factored as P(command) × P(part | command).
-- Each input's trust `w̃_k` is a base weight (voice 0.5, gesture 0.3, gaze 0.2) × its current reliability
+- Each input's trust `w̃_k` is a base weight (voice 0.45, gesture 0.45, gaze 0.1: voice and hand are equal, so the clearer one wins and a tie asks) × its current reliability
   `r_k` (speech confidence, tracking quality, calibration error) × how close in time it is to the moment
   the user referred to (`t_ref` = the word "this"/"that", else the gesture's start, else speech start).
 - An input with no opinion (for example "mark *this*" names no part) defers to the weighted consensus of the
@@ -121,9 +121,10 @@ F(p)       = 1 − exp(−Σ_j exp(−d_pj² / 2s²))             s = 2.5 · max
 **Decision rules (in order):**
 1. System off, or movement judged unintentional: ignore.
 2. No command from any input: ignore.
-3. Too little total signal (Σ u_k < 0.25): ignore and ask to repeat.
+3. Too little total signal (Σ u_k < 0.225): ignore and ask to repeat.
 4. The command needs a part and nothing indicates one: ask "which part?".
-5. Speech and pointing are each at least 70% sure of different parts: ask which one.
+5. Speech and pointing are each at least 70% sure of different parts: for risky commands, ask which one; for
+   safe ones (demo scene) the equation's winner is taken. The test canvas always asks.
 6. The top two are within the required margin: ask, offering both.
 7. The best score is below the minimum: ignore.
 8. Sign-off / reset without the verified technician: refused, with the reason.
@@ -170,7 +171,9 @@ mic ─► VAD ─► Whisper (GPU) ─► wake word / look-to-talk ─► keywo
 - **Point to lock** (`lock.py`): hover is "sticky" (a neighbour must be clearly closer to take over), and
   pointing at a part for 0.6 s locks it; gestures, "this" and part-less commands act on the locked part.
 - **Head direction / gaze** (`gaze.py`): a 14 s smooth-pursuit calibration (follow a moving dot) fits a
-  head-angle → screen map with lag search and outlier rejection, then 5 check dots measure the error.
+  head-angle → screen map with lag search and outlier rejection, then 5 check dots measure the error. Gaze is
+  the weakest input (an ordinary webcam): it is only used after a calibration that passes its check, with a
+  low base weight.
 - **Two-hand grab** (`grab.py`): both hands open, raised, level and apart, held still 0.5 s, grab the 3-D
   view. Pulling apart zooms in, moving turns / tilts like a mouse drag, and dropping a hand lets go. Other
   gestures are ignored while the view is held, and a gesture fired by the hands coming up is dropped.
@@ -307,8 +310,9 @@ peace are not in those datasets and are tested on our own participants only.
 | **Trained MLP** | **99.8%** | **97.0%** |
 
 Resting hands in our recordings read as open 4% of the time (rule: 58%). On 65 minutes of IPN strangers'
-non-gesture activity, one hand alone would start a grab 0.4 times a minute (rule: 2.9); both hands at once
-is rarer still.
+non-gesture activity, one hand alone would start a grab 0.4 times a minute (rule: 2.9). Replaying the real
+two-hand grab on the same videos with both hands tracked: **0 accidental grabs** (both hands were in view only
+6% of that time, so this covers about 4 minutes of two-handed activity).
 
 **Latency:**
 
@@ -354,6 +358,10 @@ run_server.bat                                   # starts everything and opens h
 Options: `--no-llm`, `--no-speech`, `--no-whisper`, `--no-faceid`, `--whisper-model distil-large-v3`,
 `--gesture-model cnn`, `--always-listening` (act on all speech, not only after "Hey Nova"),
 `--fresh-job`, `--no-cloud` (Nova local only), `--no-learning`.
+
+**Deploying** (kiosk laptop, another PC, viewers on another screen, what a web version would need):
+[`docs/DEPLOY.md`](docs/DEPLOY.md). One click for a demo: `tools\start_kiosk.bat` (server + full-screen app
+window); `tools\install_autostart.bat` starts it at log-in.
 
 For a demo: **plug the laptop in** (on battery tracking drops to ~8 fps), use good light on the face, close
 heavy apps, make sure Ollama is running (`ollama list` shows qwen3.5:4b) and that every pre-flight item on
@@ -402,7 +410,7 @@ python -m canvas_app.learning.benchmark                       # ONNX parity + CP
 python -m canvas_app.evaluation.trials_eval                   # trial results + baselines -> results/trials
 python -m canvas_app.evaluation.false_activations             # false activations per minute
 python -m canvas_app.evaluation.speech_bench                  # speech understanding (needs Ollama)
-python -m canvas_app.evaluation.grab_false_starts             # accidental two-hand grabs on IPN strangers
+python -m canvas_app.evaluation.grab_false_starts [--two-hands]  # accidental two-hand grabs on IPN strangers
 python -m canvas_app.selflearn.nightly --dry-run              # what tonight's self-learning would do
 ```
 
@@ -469,8 +477,10 @@ docs/            BACKEND.md (API contract), HANDOFF.md (full project record), TR
 
 - Gesture recognition for strangers is good but not product grade (85% recall); voice, point-and-hold and
   pinch are the dependable path, gestures are shortcuts. Only 3 people recorded; more people is the biggest lever.
-- The two-hand grab's accidental-start rate with both hands at once could not be measured on public data
-  (the tracked datasets follow one hand).
+- The two-hand grab's accidental-start test covers only ~4 minutes of two-handed activity (people in the
+  public data mostly use one hand); there is no public data of deliberate two-hand grabs.
+- Head direction (gaze) from an ordinary webcam is the weakest input: it is only used after a calibration that
+  passes its check, and with a low weight.
 - Liveness uses an ordinary webcam (blink + head turn): a replayed video could pass without a depth camera.
 - Free cloud tiers have daily limits; Nova then falls back to the local 4B model (less knowledgeable, no
   expert answers).

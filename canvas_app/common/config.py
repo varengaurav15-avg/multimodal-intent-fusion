@@ -50,6 +50,13 @@ class TrackingConfig:
     cursor_hand_shift: float = 0.1
     cursor_min_cutoff: float = 0.8      # lower: steadier when the hand is still
     cursor_beta: float = 0.08           # higher: less lag when the hand moves fast
+    # Precision pointing (19 Dec, Varun: "hard to get the cursor onto fan blade 7"): a slow hand moves the
+    # cursor only this fraction as far (fine aiming, like a mouse); a fast hand moves it fully and pulls it
+    # back onto the finger. Fan blades are ~0.04 of the screen apart; hand shake was up to 0.025 per step.
+    cursor_precision_gain: float = 0.4
+    cursor_slow_speed: float = 0.15     # screen widths per second: at or below, precision gain
+    cursor_fast_speed: float = 0.9      # at or above, full gain
+    cursor_max_offset: float = 0.06     # the cursor never drifts further than this from the finger
     # "Hand raised in front of the body" for the intent gate. x widened from 0.2-0.8 on 11 Dec: live,
     # gestures made comfortably to the side were rejected as "hand outside the active area". y widened
     # from 0.7 to 0.85 on 12 Dec: swipes at 0.97-0.99 confidence made low in the frame were rejected too.

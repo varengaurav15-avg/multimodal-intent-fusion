@@ -8,6 +8,8 @@ probabilities + quality). So the SAME trials are re-decided offline by:
   proposed            the system as it ran (logged decision)
   fixed_weights       same equation, w_k fixed (0.5/0.3/0.2), no quality scaling
   no_conflict_check   same equation without the "inputs disagree" rule
+  equation_resolves_safe  the demo's policy (19 Dec): a conflict on a SAFE command is settled by the
+                      equation, only risky commands ask
   no_friction         same equation with lambda = 0 (no crowding penalty)
   speech_over_gesture the usual rule: the voice command wins; the part is the one named,
                       else the one pointed at, else the one looked at; never asks back
@@ -34,7 +36,8 @@ from canvas_app.trials.runner import TrialConfig, Trial, grid_targets, score_out
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 OUT = PROJECT_ROOT / "results" / "trials"
-METHODS = ["proposed", "fixed_weights", "no_conflict_check", "no_friction", "speech_over_gesture"]
+METHODS = ["proposed", "fixed_weights", "no_conflict_check", "equation_resolves_safe", "no_friction",
+           "speech_over_gesture"]
 OUTCOMES = ["correct", "clarified", "wrong", "missed"]
 
 
@@ -100,6 +103,9 @@ def _engine(method: str) -> ScoringEngine:
     cfg = EngineConfig()
     if method == "no_conflict_check":
         cfg.conflict_check = False
+    if method == "equation_resolves_safe":
+        from canvas_app.fusion.engine import DEMO_CONFLICT_ASK_TIERS
+        cfg.conflict_ask_tiers = DEMO_CONFLICT_ASK_TIERS
     if method == "no_friction":
         cfg.lam = 0.0
         cfg.tiers = {name: {**t, "lam": 0.0} for name, t in cfg.tiers.items()}

@@ -156,6 +156,9 @@ FACE_KEEP_SCORE = 0.30
 FACE_GUEST_FRAMES = 12
 FACE_RETURN_S = 30.0
 FACE_STRICT_S = 3.0      # sign-off / reset need a full-strength match of the user this recently
+# The relaxed keep-score only holds for this long after the last full-strength match (security review,
+# 18 Dec): a different person scoring >= 0.30 can't inherit the session (name, memories) indefinitely.
+FACE_KEEP_WINDOW_S = 20.0
 # When the keyword parser and the LLM agree on a command, the words were heard well enough even if
 # Whisper's own word confidence is low (11 Dec: "Undo. Undo." at 0.44 fell under the signal gate).
 AGREED_ASR_FLOOR = 0.7
@@ -692,6 +695,15 @@ class Runtime:
         self.gaze_model = model
         self._gaze_filter = GazeMapper(model) if model is not None else None
 
+    GAZE_MAX_ERROR = 0.14    # calibration check error ("ok" or better); worse = gaze not used (19 Dec)
+
+    def gaze_trusted(self) -> bool:
+        """Gaze counts only after a calibration that passed its check (18 Dec live: a "poor" one, error 0.41
+        of the screen, still carried 37% of a decision's weight and picked parts the user wasn't looking at)."""
+        m = self.gaze_model
+        err = getattr(m, "check_error", None) if m is not None else None
+        return err is not None and err < self.GAZE_MAX_ERROR
+
     def _update_gaze(self, raw_yaw, raw_pitch, t) -> Optional[Tuple[float, float]]:
         if self._gaze_filter is None:
             self.gaze_point = None
@@ -797,6 +809,7 @@ class Runtime:
         if res.user is not None and res.user == cur:
             self._strict_seen_t = t                # full-strength match: needed for sign-off / reset
         if (uid == "guest" and cur != "guest" and res.scores.get(cur, 0.0) >= FACE_KEEP_SCORE
+                and t - self._strict_seen_t <= FACE_KEEP_WINDOW_S
                 and max((v for k, v in res.scores.items() if k != cur), default=0.0) < res.scores[cur]):
             # the signed-in person, seen a little worse (light, angle): keep them. Live (12 Dec) Gaurav
             # scored 0.21-0.62 against a 0.45 accept line and flipped to Guest and back every few
@@ -1079,6 +1092,9 @@ class Runtime:
             text += f"\nLocked part (the user pointed at it; 'this' / 'it' means it): {PARTS[self.lock.part].name}."
         rem = self.reminders_text(time.perf_counter())
         text += f"\nReminders set: {rem}." if rem else "\nNo reminders set."
+        if self.user.id != "guest":
+            text += ("\nFace check: passed this session (verified technician if the role allows sign-off)."
+                     if self.user_live else "\nFace check: not passed yet this session (sign-off needs it).")
         mem = self.memory.facts(self.user.id, self.user.name)
         if mem:
             text += "\n" + mem
@@ -1114,7 +1130,7 @@ class Runtime:
         pid = None
         smp = self.history[-1] if self.history else None
         if smp is not None and now - smp.t < 0.5:
-            pt = (smp.pointer if smp.pointing else None) or smp.gaze
+            pt = (smp.pointer if smp.pointing else None) or (smp.gaze if self.gaze_trusted() else None)
             pid = part_under(pt, self.targets())
         if pid != self._focus_state[0]:
             self._focus_state = (pid, now)
@@ -1147,9 +1163,24 @@ class Runtime:
         if self.lock.update(smp.t, smp.pointer, smp.pointing, self.targets()):
             pid = self.lock.part
             self.emit("lock", part=pid, name=PARTS[pid].name if pid in PARTS else pid)
+            self._aim_hint(smp.t)
         smp.hover = self.lock.hover.part if smp.pointing else None
         if not self._lock_hist or self._lock_hist[-1][1] != self.lock.part:
             self._lock_hist.append((smp.t, self.lock.part))
+
+    AIM_CHANGES, AIM_WINDOW_S, AIM_HINT_EVERY_S = 4, 10.0, 60.0
+
+    def _aim_hint(self, t: float) -> None:
+        """The lock keeps jumping between neighbours (small parts like fan blades): suggest an easier way."""
+        times = getattr(self, "_lock_change_times", [])
+        times = [x for x in times if t - x <= self.AIM_WINDOW_S] + [t]
+        self._lock_change_times = times
+        if len(times) >= self.AIM_CHANGES and t - getattr(self, "_aim_hint_t", -math.inf) >= self.AIM_HINT_EVERY_S:
+            self._aim_hint_t = t
+            name = self.opts.assistant_name
+            self.emit("toast", level="info", text=f"Small parts are hard to hit: zoom in (two open hands, or "
+                                                  f"\u201cHey {name}, zoom in\u201d), or just say the part, "
+                                                  f"like \u201cHey {name}, fan blade 7\u201d.")
 
     def _lock_at(self, t: float) -> Optional[str]:
         """The part that was locked at time t (from the lock history)."""
@@ -1372,7 +1403,12 @@ class Runtime:
                  "turn", "help", "lost", "this", "that", "these", "those", "them", "fix", "check", "carry",
                  "continue", "start", "finish", "done", "limit", "limits", "warning", "warnings", "safety", "spec",
                  "specs", "manual", "task", "tasks", "tf", "turbofan", "should", "progress", "left", "remaining",
-                 "update", "order", "screen", "app", "gesture", "gestures", "point", "pointing", "locked", "wrong"}
+                 "update", "order", "screen", "app", "gesture", "gestures", "point", "pointing", "locked", "wrong",
+                 "it", "sort", "handle", "deal", "proceed", "care", "go", "do", "doing", "work", "working"}
+    # the short prompt is for questions and small talk; anything else may be an order ("sort it out")
+    GENERAL_START = {"who", "what", "whats", "when", "where", "why", "how", "hows", "which", "whose", "is",
+                     "are", "was", "were", "can", "could", "would", "will", "does", "did", "tell", "explain",
+                     "define", "hi", "hello", "hey", "thanks", "thank", "good", "morning", "evening", "nice"}
 
     def _job_vocab(self) -> set:
         vocab = getattr(self, "_job_vocab_cache", None)
@@ -1398,8 +1434,13 @@ class Runtime:
                     or any(t.isdigit() for t in toks))
 
     def _is_general(self, text: str) -> bool:
-        """For the short prompt: demo scene, and nothing in the words about the engine, the job or the app."""
-        return self.mode == "demo" and not self._about_job(text)
+        """For the short prompt: demo scene, a question or small talk, and nothing in the words about the
+        engine, the job or the app."""
+        if self.mode != "demo" or self._about_job(text):
+            return False
+        from canvas_app.speech.understanding import normalise_text, strip_call
+        toks = strip_call(normalise_text(text or ""), self.opts.assistant_name.lower())
+        return bool(toks) and (toks[0].replace("'", "") in self.GENERAL_START or (text or "").strip().endswith("?"))
 
     def _brief_facts(self) -> str:
         """The facts for the short prompt: who, when, what Nova remembers, reminders."""
@@ -1570,6 +1611,17 @@ class Runtime:
             if not FORGET_RE.search(request or ""):
                 return "Failed: the user did not ask to forget anything; nothing was forgotten."
             return self.memory.forget(self.user.id, str(args.get("about", "")))
+        if name == "verify_identity":
+            if self.user.id == "guest":
+                return ("Failed: nobody is signed in with Face ID. Tell the user: a technician signs in with Face ID "
+                        "on the start screen first; guests can't sign off.")
+            if self.user_live:
+                return f"Done: already verified this session. Tell the user to say: Hey {self.opts.assistant_name}, sign off."
+            if not self.opts.face_id:
+                return "Failed: the face check is switched off on this computer."
+            self.start_liveness()
+            return ("Done: the face check started (prompts on screen). Tell the user in one sentence: look at the "
+                    "camera, blink slowly, then turn your head to one side and back.")
         if name == "part_info":
             return part_info_text(self.resolve_part(str(args.get("part", ""))), PARTS, self.work.state())
         if name == "set_view":
@@ -2217,7 +2269,7 @@ class Runtime:
                 # part just worked on (12 Dec log: the app asked "which part?")
                 evidence["voice"].target_probs = {referent: 1.0}
                 evidence["voice"].detail["referent"] = referent
-        if smp is not None and smp.gaze is not None and self.gaze_model is not None:
+        if smp is not None and smp.gaze is not None and self.gaze_model is not None and self.gaze_trusted():
             evidence["gaze"] = gaze_evidence(smp.gaze, (self.gaze_model.sigma_x, self.gaze_model.sigma_y),
                                              targets, 1.0 if smp.face else 0.0)
             evidence["gaze"].t = smp.t
@@ -2234,6 +2286,11 @@ class Runtime:
         if g is not None and g.times and g.wrist:
             feats.update(motion_features(g.times, g.wrist, g.hand_scale))
         intent = self.intent(feats)
+        from canvas_app.fusion.engine import DEMO_CONFLICT_ASK_TIERS
+        # demo: a clear voice-vs-pointing conflict on a safe command is settled by the equation; the test
+        # canvas keeps asking on every conflict (the trials measure exactly that)
+        self.engine.cfg.conflict_ask_tiers = (DEMO_CONFLICT_ASK_TIERS if self.mode == "demo"
+                                              else ("safe", "high", "default"))
         dec = self.engine.decide(evidence, targets, self.toggle.value, intent.value,
                                  self.operator_verified, now, t_ref=t_ref)
         if (dec.kind == "execute" and dec.best and s is not None and s.command_probs
@@ -2395,7 +2452,8 @@ class Runtime:
         return {
             "t": time.time(), "fps": round(self.fps, 1), "mode": self.mode,
             "hands": self.hands_view, "face": self.face_view,
-            "gaze": None if self.gaze_point is None else [round(self.gaze_point[0], 4), round(self.gaze_point[1], 4)],
+            "gaze": None if self.gaze_point is None or not self.gaze_trusted()
+            else [round(self.gaze_point[0], 4), round(self.gaze_point[1], 4)],
             "gaze_sigma": None if self.gaze_model is None else [round(self.gaze_model.sigma_x, 4),
                                                                 round(self.gaze_model.sigma_y, 4)],
             "gesture_probs": self.gesture_probs, "canned": self.canned_view,

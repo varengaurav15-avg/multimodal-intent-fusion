@@ -127,7 +127,14 @@ class IntentGate:
         if speech_only or hard_reject:
             return r                       # safety rules and speech stay rule-based
         x = np.array([[float(f.get(k, 0.0)) for k in INTENT_FEATURES]], dtype=np.float32)
+        if not np.isfinite(x).all():
+            # a missing feature (the hand lost for a few frames: speed = NaN) made p = NaN, which read as
+            # "incidental": 18 Dec log, 6 deliberate loops / swipes at 0.86-0.99 were rejected. The rule
+            # gate decides instead.
+            return r
         prob = float(self.session.run(None, {"x": x})[0].reshape(-1)[-1])
+        if not np.isfinite(prob):
+            return r
         ok = prob >= self.threshold
         return IntentResult(float(ok), prob, f"learned gate p={prob:.2f}" + ("" if ok else " (looks incidental)"), f)
 
@@ -136,8 +143,12 @@ def motion_features(times: List[float], points: List[np.ndarray], hand_scale: fl
     """Speed / acceleration of the wrist over a gesture, in hand sizes per second."""
     if len(times) < 3:
         return {"duration_s": 0.0, "speed_mean": 0.0, "speed_max": 0.0, "accel_max": 0.0}
-    t = np.asarray(times)
-    p = np.asarray(points)[:, :2] / max(hand_scale, 1e-3)
+    t = np.asarray(times, dtype=np.float64)
+    p = np.asarray(points, dtype=np.float64)[:, :2] / max(hand_scale, 1e-3)
+    ok = np.isfinite(t) & np.isfinite(p).all(axis=1)          # frames where the hand was lost: skipped
+    t, p = t[ok], p[ok]
+    if len(t) < 3:
+        return {"duration_s": 0.0, "speed_mean": 0.0, "speed_max": 0.0, "accel_max": 0.0}
     dt = np.maximum(np.diff(t), 1e-3)
     v = np.linalg.norm(np.diff(p, axis=0), axis=1) / dt
     a = np.abs(np.diff(v)) / dt[1:] if len(v) > 1 else np.zeros(1)

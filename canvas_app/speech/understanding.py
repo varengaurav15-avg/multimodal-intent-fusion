@@ -396,6 +396,12 @@ class SpeechUnderstanding:
             # the LLM (2.6 s), came back as a "choice" without the part, and the question expired (12 Dec)
             kw.source, kw.understanding_conf = "keywords-fast", 0.9   # LLM skipped: ~0.3 s instead of 1.2-2.5 s
             return kw
+        if (pending_question and kw_cmd is None and kw_tgt and len(kw_tgt) == 1 and len(toks) <= 6
+                and not set(toks) & (NEGATIONS | QUESTION_WORDS)):
+            # "EGT probe 2." answering "which part?": the part is all there is (18 Dec log: the LLM took
+            # 3.5 s, returned no part, and the question expired)
+            kw.source, kw.understanding_conf = "keywords-fast", 0.9
+            return kw
         if agent and not pending_question:
             kw.intent, kw.source, kw.command_probs, kw.target_probs = "other", "agent", None, None
             kw.target_mode, kw.understanding_conf = "none", 0.9

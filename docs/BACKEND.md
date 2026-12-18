@@ -97,10 +97,12 @@ Gaze calibration: after `POST /api/calibrate/start` the UI draws the dot with th
 
 1. System off or movement judged unintentional → ignore.
 2. No command from any input → ignore.
-2b. Too little signal in total (Σ_k u_k < 0.25: inputs faint, unsure or out of step in time) → ignore,
+2b. Too little signal in total (Σ_k u_k < 0.225: inputs faint, unsure or out of step in time) → ignore,
    ask to repeat (toast "Say it again?").
 3. Command needs a part and nothing indicates one → ask "which part?".
-4. Speech and pointing each clearly (p ≥ 0.7) pick different parts → ask which one (gaze excluded).
+4. Speech and pointing each clearly (p ≥ 0.7) pick different parts → ask which one (gaze excluded). In the demo
+   scene only for HIGH-tier commands; for SAFE ones the equation's winner is taken (reason "inputs disagreed: the
+   equation chose", `extra.conflict_resolved`). The test canvas asks for every tier.
 5. Top two within Margin_c and together ≥ Min_c → ask (two options).
 6. Best score below Min_c → ignore.
 7. Sign-off / reset without the verified technician → refused, with the reason shown.

@@ -1,7 +1,7 @@
 import { Suspense, useEffect, useMemo, useRef } from "react";
 import * as THREE from "three";
 import { Canvas, useFrame, useThree } from "@react-three/fiber";
-import { Bvh, CameraControls, ContactShadows, Environment, Lightformer, MeshReflectorMaterial } from "@react-three/drei";
+import { AdaptiveDpr, Bvh, CameraControls, ContactShadows, Environment, Lightformer, MeshReflectorMaterial } from "@react-three/drei";
 import { Bloom, EffectComposer, N8AO, Outline, Selection, SMAA, ToneMapping, Vignette } from "@react-three/postprocessing";
 import { ToneMappingMode } from "postprocessing";
 import { Engine } from "./Engine";
@@ -251,10 +251,33 @@ function Projector() {
   return null;
 }
 
+/* ------------------------------------------------------------------ smooth scrolling */
+/* While a panel scrolls, the 3-D view renders at a lower resolution for a moment (AdaptiveDpr), so the
+   GPU has room for the glass blur and the scroll itself; it sharpens again ~0.35 s after the scrolling
+   stops (19 Dec, Varun: "scrolling the panels feels stuck"). */
+function ScrollCalm() {
+  const regress = useThree((s) => s.performance.regress);
+  useEffect(() => {
+    const onScroll = (e: Event) => {
+      const t = e.target as HTMLElement | null;
+      if (t && t.closest && t.closest("canvas")) return;      // zooming the engine with the wheel: full quality
+      regress();
+    };
+    document.addEventListener("scroll", onScroll, { capture: true, passive: true });
+    document.addEventListener("wheel", onScroll, { capture: true, passive: true });
+    return () => {
+      document.removeEventListener("scroll", onScroll, { capture: true });
+      document.removeEventListener("wheel", onScroll, { capture: true });
+    };
+  }, [regress]);
+  return null;
+}
+
 /* ------------------------------------------------------------------ canvas */
 export function Scene() {
   return (
     <Canvas shadows dpr={[1, 1.5]} flat gl={{ antialias: false, powerPreference: "high-performance", stencil: false }}
+      performance={{ min: 0.5, debounce: 350 }}
       camera={{ fov: 32, near: 0.1, far: 60, position: [HOME.pos.x, HOME.pos.y, HOME.pos.z] }}
       onPointerMissed={() => { focusRef.id = null; }}>
       <Suspense fallback={null}>
@@ -277,6 +300,8 @@ export function Scene() {
         </Selection>
         <CameraRig />
         <Projector />
+        <AdaptiveDpr />
+        <ScrollCalm />
       </Suspense>
     </Canvas>
   );

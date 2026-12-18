@@ -57,6 +57,12 @@ def tool_specs(commands: Sequence[Any], part_ids: Sequence[str]) -> List[Dict[st
                 "part": {"type": "string", "description": "part id it is about (same ids as do_action), or empty"}},
                 "required": ["text"]}}},
         {"type": "function", "function": {
+            "name": "verify_identity",
+            "description": ("Start the face check that makes the signed-in technician verified (needed for sign-off "
+                            "and reset): the user blinks slowly, then turns their head to one side and back. Use it "
+                            "when they ask to be verified, ask how to sign off, or a sign-off was just refused."),
+            "parameters": {"type": "object", "properties": {}}}},
+        {"type": "function", "function": {
             "name": "set_view",
             "description": "Change the 3-D view: xray_on (see through the casing), xray_off, home (reset the "
                            "camera to the start view), zoom_in, zoom_out, turn_left, turn_right (turn the engine "

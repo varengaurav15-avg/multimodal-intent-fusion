@@ -22,7 +22,8 @@ def engine(**kw):
 
 def test_worked_example_quiet_room():
     # Summary 6.4: voice 0.8/0.2, gesture 0.4/0.6, gaze 0.7/0.3, weights 0.5/0.3/0.2, F=0.1 both.
-    e = engine(lam=0.10, friction_mode="margin", margin_mu=0.0)   # friction equal -> ignore for ranking
+    e = engine(lam=0.10, friction_mode="margin", margin_mu=0.0,    # friction equal -> ignore for ranking
+               base_weights={"voice": .5, "gesture": .3, "gaze": .2})  # the synopsis' weights (gaze is 0.1 since 19 Dec)
     evid = {"voice": ev("voice", {"delete": 1}, {"circle": .8, "square": .2}),
             "gesture": ev("gesture", None, {"circle": .4, "square": .6}),
             "gaze": ev("gaze", None, {"circle": .7, "square": .3})}
@@ -184,10 +185,10 @@ def test_lambda_is_per_command():
 
 def test_signal_gate_asks_to_repeat():
     e = ScoringEngine(TIER_CMDS, EngineConfig())
-    d = e.decide({"voice": ev("voice", {"mark": 1.0}, {"a": 1.0}, q=0.4)}, APART)   # u = 0.5 * 0.4 = 0.20
+    d = e.decide({"voice": ev("voice", {"mark": 1.0}, {"a": 1.0}, q=0.4)}, APART)   # u = 0.45 * 0.4 = 0.18
     assert d.kind == "ignore" and d.reason == "signal too weak" and d.extra["ask"] == "repeat"
-    assert d.extra["signal"] == pytest.approx(0.20)
-    d = e.decide({"voice": ev("voice", {"mark": 1.0}, {"a": 1.0}, q=0.6)}, APART)   # u = 0.30
+    assert d.extra["signal"] == pytest.approx(0.18)
+    d = e.decide({"voice": ev("voice", {"mark": 1.0}, {"a": 1.0}, q=0.6)}, APART)   # u = 0.27
     assert d.kind == "execute"
 
 
@@ -201,9 +202,45 @@ def test_inputs_out_of_step_in_time_count_less():
     ptr_late = ModalityEvidence("gesture", None, {"a": 1.0}, 1.0, True, t=1.6)
     d_now = e.decide({"voice": voice, "gesture": ptr_now}, APART, t_ref=0.0)
     d_late = e.decide({"voice": voice, "gesture": ptr_late}, APART, t_ref=0.0)
-    assert d_now.weights["gesture"] == pytest.approx(0.3 / 0.8)
+    assert d_now.weights["gesture"] == pytest.approx(0.5)                          # voice and gesture equal
     assert d_late.weights["gesture"] < d_now.weights["gesture"]
     assert d_late.extra["time_factor"]["gesture"] == pytest.approx(0.1353, abs=1e-3)   # exp(-2)
     # a gesture alone, long after the moment referred to, is not enough to act on
     late_alone = ModalityEvidence("gesture", {"mark": 1.0}, {"a": 1.0}, 1.0, True, t=2.0)
     assert e.decide({"gesture": late_alone}, APART, t_ref=0.0).reason == "signal too weak"
+
+
+def test_demo_policy_lets_the_equation_settle_a_safe_conflict_but_risky_ones_ask():
+    from canvas_app.fusion.engine import DEMO_CONFLICT_ASK_TIERS, EngineConfig, ScoringEngine
+    from canvas_app.fusion.evidence import voice_evidence
+    from canvas_app.maintenance.scenario import COMMANDS
+    from canvas_app.server.runtime import default_targets
+    tg = default_targets()
+    by = {t.id: t for t in tg}
+    a, b = "blade_7", "combustor"                # 19 Dec: voice blade 7, hand on the combustor
+    assert a in by and b in by
+    cfg = EngineConfig()
+    cfg.conflict_ask_tiers = DEMO_CONFLICT_ASK_TIERS
+    e = ScoringEngine(COMMANDS, cfg)
+
+    def decide(cmd, vq=0.9, gq=0.6):
+        evid = {"voice": voice_evidence({cmd: 1.0}, {a: 1.0}, vq),
+                "gesture": hand(gesture_q=gq)}
+        return e.decide(evid, tg)
+
+    def hand(gesture_q):
+        from canvas_app.fusion.types import ModalityEvidence
+        return ModalityEvidence("gesture", None, {b: 0.95}, gesture_q, True)
+
+    d = decide("inspect")                          # safe: the equation picks the clearer input (voice here)
+    assert d.kind == "execute" and d.best.candidate.target == a and "equation" in d.reason
+    assert d.extra.get("conflict_resolved") == "equation"
+    d = decide("inspect", vq=0.55, gq=0.95)        # the hand clearer: the hand wins (equal base weights)
+    assert d.kind == "execute" and d.best.candidate.target == b
+    d = decide("remove")                           # risky: still asks
+    assert d.kind == "clarify" and d.reason == "inputs disagree"
+    assert EngineConfig().conflict_ask_tiers == ("safe", "high", "default")   # trials: every conflict asks
+
+
+def ev_(name, cmd, tgt):
+    return ev(name, cmd, tgt)

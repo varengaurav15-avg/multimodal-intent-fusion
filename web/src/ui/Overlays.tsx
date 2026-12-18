@@ -171,9 +171,9 @@ export function Pointers() {
 /* Two open hands hold the engine: a chip at the top while it is held (and a filling bar while the
    hands hold still before it grabs), so the user knows why the view moves and how to let go. */
 export function GrabChip() {
-  const grab = useStore((s) => s.live?.grab);
-  const active = Boolean(grab?.active);
-  const arming = grab?.arming ?? 0;
+  // scalar selectors: the live state arrives ~20 times a second as new objects (no needless re-renders)
+  const active = useStore((s) => Boolean(s.live?.grab?.active));
+  const arming = useStore((s) => s.live?.grab?.arming ?? 0);
   if (!active && arming < 0.15) return null;
   return (
     <div className={`glass grab-chip${active ? " on" : ""}`} role="status">

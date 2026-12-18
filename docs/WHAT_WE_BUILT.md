@@ -42,7 +42,7 @@ Read it left to right:
 | **G_toggle** (0 or 1) | Is the system switched on? A wave, saying "Hey Nova", or tapping the orb switches it on. |
 | **I_intent** (0 or 1) | Was this movement deliberate? A small learned model looks at how confident the gesture was, where the hand is, how fast it moves. A hand resting on the desk is not a command. |
 | **P_k(command, part)** | What each input thinks: voice says "remove blade 7" with 90% confidence; the finger points at blade 7 or blade 8; gaze is around that area. |
-| **w̃_k(t)** | How much to trust each input *right now*. Starts at voice 0.5, gesture 0.3, gaze 0.2, then scaled by that input's quality (a noisy word counts less) and by timing (a gesture made 3 seconds away from the word "this" counts less). |
+| **w̃_k(t)** | How much to trust each input *right now*. Starts at voice 0.45, gesture 0.45, gaze 0.1 (voice and hand equal, so whichever is clearer wins; gaze lowered from 0.2 after live tests: head direction misled more than it helped), then scaled by that input's quality (a noisy word counts less) and by timing (a gesture made 3 seconds away from the word "this" counts less). |
 | **λ_c · F(part)** | A penalty when the part is in a crowd of similar parts (18 fan blades next to each other). Bigger penalty for risky commands. |
 
 Then the decision rules:

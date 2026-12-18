@@ -56,9 +56,10 @@ def test_switch_to_another_part_and_release_on_empty_space():
     feed(lk, 0.0, 0.7, (0.30, 0.5))
     assert lk.part == "a"
     assert feed(lk, 1.0, 1.4, (0.40, 0.5)) == [] and lk.part == "a"      # passing over b quickly
-    assert feed(lk, 1.433, 1.8, (0.40, 0.5))[0][1:] == ("locked", "b")
-    assert feed(lk, 2.0, 3.0, (0.9, 0.9)) == [] and lk.part == "b"       # brief point at nothing
-    assert feed(lk, 3.033, 3.7, (0.9, 0.9))[0][1:] == ("released", None)
+    # moving a lock takes MOVE_FACTOR x the dwell (19 Dec): 1.02 s on b
+    assert feed(lk, 1.433, 2.2, (0.40, 0.5))[0][1:] == ("locked", "b")
+    assert feed(lk, 2.3, 3.3, (0.9, 0.9)) == [] and lk.part == "b"       # brief point at nothing
+    assert feed(lk, 3.333, 4.0, (0.9, 0.9))[0][1:] == ("released", None)
 
 
 def hold_point(rt, target_id, seconds=0.9, drift_to=None, drift_s=0.6):
@@ -134,3 +135,34 @@ def test_sticky_hover_does_not_flicker_between_neighbouring_blades():
     s2 = StickyHover()
     assert s2.update((0.5, 0.62), [case, ring[0]]) == "fan_case"
     assert s2.update((ring[0].x, ring[0].y), [case, ring[0]]) == "blade_1"
+
+
+def test_moving_an_existing_lock_takes_longer_than_the_first_lock():
+    from canvas_app.perception.lock import DWELL_S, MOVE_FACTOR, PointLock
+    from canvas_app.fusion.types import Target
+    tg = [Target("blade_7", "Fan blade 7", 0.40, 0.5, 0.02), Target("blade_8", "Fan blade 8", 0.50, 0.5, 0.02)]
+    lk = PointLock()
+    t = 0.0
+    while lk.part is None and t < 2:
+        lk.update(t, (0.40, 0.5), True, tg)
+        t += 0.05
+    assert lk.part == "blade_7" and t <= DWELL_S + 0.1
+    t0 = t
+    while lk.part == "blade_7" and t < 5:
+        lk.update(t, (0.50, 0.5), True, tg)
+        t += 0.05
+    assert lk.part == "blade_8" and t - t0 >= DWELL_S * MOVE_FACTOR - 0.05
+
+
+def test_precision_cursor_moves_less_for_slow_hands_and_fully_for_fast():
+    from canvas_app.perception.hands import CursorMapper
+    m = CursorMapper(region=(0.0, 0.0, 1.0, 1.0))
+    m.smooth = False
+    m.update(0.5, 0.5, 0.0)
+    x = 0.5
+    for i in range(1, 11):                       # slow: 0.002 per frame at 30 fps = 0.06 / s
+        x += 0.002
+        out = m.update(x, 0.5, i / 30)
+    assert abs((out[0] - 0.5) - 0.4 * 0.02) < 0.002          # moved ~40% as far
+    out = m.update(0.9, 0.5, 11 / 30)            # a fast sweep: follows and stays near the finger
+    assert abs(out[0] - 0.9) <= 0.06 + 1e-6

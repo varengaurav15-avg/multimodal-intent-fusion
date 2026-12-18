@@ -18,14 +18,14 @@ object, even when inputs are noisy or contradict each other.
 Score(c,p) = G_toggle · I_intent · [ Σ_k w̃_k(t) · P_k(c,p)  −  λ_c · F(p) ]    k ∈ {voice, gesture, gaze}
 P_k(c,p)   = P_k(c) × P_k(p | c)                         (c, p) = (command, part) candidate
 u_k        = w_k · r_k · exp(−(t_ref − t_k)² / 2σ_t²),  σ_t = 0.8 s,  input dropped if r_k < 0.05
-w̃_k        = u_k / Σ_m u_m;   signal gate: Σ_k u_k ≥ 0.25, else ignore ("say that again")
+w̃_k        = u_k / Σ_m u_m;   signal gate: Σ_k u_k ≥ 0.225, else ignore ("say that again")
 ```
 (New equation from Varun, 10 Dec evening: per-command risk tiers + time-weighted inputs + signal gate.)
 - **G_toggle** ∈ {0,1}: engagement switch, switched ON by a wave (open palm side to side near the face; a wave
   never switches it off since 11 Dec, off = the UI switch);
   calling the assistant ("Hey Nova") or tapping its orb also switches it on.
 - **I_intent** ∈ {0,1}: intent gate: deliberate vs incidental movement (rules now; learned model optional).
-- **w̃_k(t)**: per-input trust = base weight (voice .5, gesture .3, gaze .2) × reliability r_k × time
+- **w̃_k(t)**: per-input trust = base weight (voice .45, gesture .45, gaze .1 since 19 Dec; was .5 / .3 / .2; signal gate 0.225, was 0.25) × reliability r_k × time
   factor, renormalised. t_ref = the deictic word's time, else the gesture's, else speech start; t_k = the
   point of input k's evidence span (utterance words / gesture frames) closest to t_ref (pointer and gaze
   are read at t_ref). Typed input has no word times: no time weighting. Optional learned weight network
@@ -150,7 +150,7 @@ mic ─► AudioHub + VAD (speech/audio.py) ─► Whisper (GPU) ∥ Vosk ─►
 
 **Engine decision order** (fusion/engine.py): gates closed → ignore · no command → ignore · command needs a
 part and nothing indicates one → clarify (ask target) · voice and pointing each ≥ 0.7 sure of DIFFERENT parts →
-clarify ("inputs disagree") · top two within margin and together ≥ min_score → clarify · best < 0.20 → ignore ·
+clarify ("inputs disagree"; demo scene: HIGH tier only, SAFE commands take the equation's winner, 19 Dec) · top two within margin and together ≥ min_score → clarify · best < 0.20 → ignore ·
 operator-only and not verified → ignore (runtime shows why and starts liveness) · destructive, or
 confirm-if-gesture-only without a spoken command → confirm · else execute.
 **Silent inputs defer:** an input with no opinion on the command or the part uses the weighted consensus
@@ -220,7 +220,7 @@ ablation tags, intent-gate trainer (logistic regression → ONNX, threshold for 
 held-out people; hard safety rules stay on top), weight-network trainer (numpy, starts at rule weights, saved
 only if better on held-out people), FastAPI server, `run_server.bat`, `tools\pretrain.bat`, `tools\train_all.bat`.
 
-Tests: 329 total, all pass (17 Dec). Benchmark BENCH_EXIT=0 (ONNX CPU ms: cnn 0.20, gru 0.30,
+Tests: 341 total, all pass (17 Dec). Benchmark BENCH_EXIT=0 (ONNX CPU ms: cnn 0.20, gru 0.30,
 transformer 0.24, stgcn 1.44).
 
 **First live run (9 Dec, camera + mic + Whisper on cuda + qwen3.5:4b):** all pre-flight items ok except
@@ -631,6 +631,35 @@ always listen"; "it can't tell titan from tighten"; "still hard to get the curso
   65 min of non-gesture activity, ONE hand open + raised + still 0.5 s = upper bound for two hands): 0.40/min
   (rule 2.89/min); IPN's deliberate open-palm gestures arm 9-14/min. Jester has no two-hand open-palm class and
   no public set has this gesture, so the motion part (zoom / turn) is tracking, not recognition: not trained.
+- **Pointing + conflicts (19 Dec, from the 02:26 rehearsal; Varun chose "equation decides, risky asks").**
+  Trace: aiming at fan blade 7 for ~50 s, the lock jumped between blades 6 / 7 / 8 ~15 times and fan case <->
+  blade 8 (blades ~0.04 apart, cursor step p90 0.025). Now: precision cursor (`CursorMapper._precise`, config
+  `cursor_precision_gain` 0.4: a slow hand moves the cursor 40% as far, a fast one fully and back onto the finger,
+  never more than 0.06 off it); moving an existing lock needs 1.7 x the dwell (`lock.MOVE_FACTOR`); 4 lock changes
+  in 10 s -> a toast suggests zooming in or naming the part (`runtime._aim_hint`). Conflicts: voice "inspect fan
+  blade 7" while pointing at the combustor asked "which one?"; Varun: the equation should decide. In the demo
+  scene a clear voice-vs-pointing conflict on a SAFE command is now settled by the equation (voice's higher weight
+  usually wins; reason "inputs disagreed: the equation chose", `extra.conflict_resolved`); HIGH-tier commands still
+  ask (`engine.DEMO_CONFLICT_ASK_TIERS`). The test canvas keeps asking on every conflict (the trials are designed
+  around it) and `trials_eval` re-decides the trials with the demo policy as method `equation_resolves_safe`.
+- **Live test 18 Dec 18:37 + fixes 19 Dec (Varun: "gaze is backfiring: keep it, no priority"; "still some
+  ambiguity").** (1) Gaze: base weight 0.2 -> 0.1, and gaze is used (fusion, focus, reticle) only after a
+  calibration whose check passed (error < 0.14, `runtime.gaze_trusted`); the session's "poor" one (0.41) had
+  carried 37% of a decision. (2) The learned intent gate rejected 6 deliberate loops / swipes (0.86-0.99): a hand
+  lost for a frame made the speed features NaN -> p NaN -> "incidental". `motion_features` skips lost frames and
+  the learned gate falls back to the rule gate on any non-finite input. (3) Answering "which part?" with just the
+  part ("EGT probe 2.") went to the LLM (3.5 s), lost the part and the question expired: a lone named part while a
+  question is open takes the keyword fast path. (4) The face check failed twice (12 s for both steps; the turn had
+  to come back within 6 deg): now 8 s per step, turn 12 deg, back within 9 deg, easier blink. (5) Nova invented a
+  "sign-off page" and a "certification course": the prompt says the app is one screen and verification = the
+  face check, the facts say whether it was passed, and a `verify_identity` tool starts it. (6) Security review of
+  the 18 Dec push: internet text (news, search) is marked untrusted and only look-ups are offered after it, tools
+  not offered in a round are never run, and the relaxed Face ID keep-score holds only 20 s after a full match
+  (`FACE_KEEP_WINDOW_S`). (7) The short prompt is only for questions / small talk ("sort it out" stays a job
+  request). (8) Two-hand grab replay on IPN with both hands tracked (`grab_false_starts --two-hands`, 42 min CPU):
+  0 accidental grabs in 65 min of non-gesture activity (both hands in view only 6% of that time). (9) Deployment:
+  `docs/DEPLOY.md`, `tools\start_kiosk.bat` (server minimised + Edge app window full screen),
+  `tools\install_autostart.bat` / `uninstall_autostart.bat`; `run_server.bat` honours `NO_BROWSER=1`.
 - **Live test 18 Dec 17:59 (on battery, ~8 fps): "the grab isn't read as well as the others, Nova not responsive".**
   Log: twice "Hey Nova" then the request was dropped by the lip check ("lips still 0.021/0.022", -31 dB, Whisper
   conf 0.55-0.85): Nova looked dead. The lip check no longer applies to speech addressed to Nova (the name in
