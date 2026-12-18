@@ -80,7 +80,7 @@ function useActivity(): Activity | null {
         }
         case "toggle":
           show({ icon: "power", tone: ev.on ? "ok" : "plain", title: ev.on ? "Listening for commands" : "Paused",
-            detail: ev.on ? "wave again to pause" : "wave to resume", ms: 2600 });
+            detail: ev.on ? "look here and talk, or point at a part" : "wave or say “Hey Nova” to start", ms: 2600 });
           break;
         case "user":
           if (ev.id && ev.id !== "guest") show({ icon: "user", tone: "ok", title: `Hi, ${String(ev.name)}`, detail: String(ev.role ?? ""), ms: 3000 });

@@ -162,7 +162,7 @@ class ClipDataset(Dataset):
 
     def __getitem__(self, i: int):
         c = self.clips[i]
-        x = augment(c.features, self.rng) if self.train else c.features
+        x = augment(c.features, self.rng, c.label) if self.train else c.features
         return torch.from_numpy(np.ascontiguousarray(x)), c.label
 
 

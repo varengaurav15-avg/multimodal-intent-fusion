@@ -7,9 +7,11 @@ import "./styles/app.css";
 import { App } from "./App";
 import { connect } from "./lib/store";
 import { initTts } from "./lib/tts";
+import { initHandTap } from "./lib/handTap";
 
 connect();
 initTts();
+initHandTap();
 createRoot(document.getElementById("root")!).render(
   <StrictMode>
     <App />

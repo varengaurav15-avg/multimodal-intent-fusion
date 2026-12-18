@@ -55,15 +55,24 @@ def _service(whisper_tr, vosk_tr):
     return svc
 
 
-def test_hallucinated_whisper_falls_back_to_vosk():
+def test_vosk_is_only_used_when_whisper_is_not_running():
     utt = Utterance(np.zeros(1600, np.float32), 0.0, 0.1, -30.0)
-    svc = _service(tr("you", 0.1), tr("", 0.0, model="vosk"))
+    # Whisper judged it noise: Vosk's command grammar must not turn the same noise into an order
+    # (live: "delete delete", "clear clear" from side conversation)
+    svc = _service(tr("you", 0.1), tr("delete delete", 0.8, model="vosk"))
     assert svc.process(utt).intent == "empty"
     asr = svc.transcripts.get_nowait()
-    assert asr["used"] == "vosk" and asr["dropped"].startswith("low confidence")
+    assert asr["used"] is None and asr["dropped"].startswith("low confidence")
+    assert asr["vosk"] is None             # Whisper ran: Vosk is not even run (crash fix, 11 Dec)
+    svc = _service(tr("", 0.0), tr("inspect blade seven", 0.8, model="vosk"))     # Whisper heard nothing
+    assert svc.process(utt).intent == "empty"
     svc = _service(tr("inspect blade seven", 0.9), tr("inspect blade seven", 0.8, model="vosk"))
     r = svc.process(utt)
     assert r.command_probs == {"inspect": 1.0} and svc.transcripts.get_nowait()["dropped"] is None
+    svc = _service(None, tr("inspect blade seven", 0.8, model="vosk"))           # no Whisper: Vosk it is
+    svc.asr = None
+    r = svc.process(utt)
+    assert r.command_probs == {"inspect": 1.0} and svc.transcripts.get_nowait()["used"] == "vosk"
 
 
 class _SlowThenReadyLLM:
@@ -141,3 +150,64 @@ def test_quiet_voice_is_not_cut_into_fragments_and_gets_gain():
     whisper = quiet * 0.01
     assert np.max(np.abs(normalise_level(whisper))) < 0.01                  # gain capped at +24 dB (noise)
     assert np.allclose(normalise_level(quiet * 60), quiet * 60)  # already loud: untouched
+
+
+def _run_segmenter(seg, speech_blocks, silence_blocks=30):
+    from canvas_app.speech.audio import BLOCK, SAMPLE_RATE
+    rng = np.random.default_rng(1)
+    block = lambda db: (rng.standard_normal(BLOCK) * 10 ** (db / 20)).astype(np.float32)  # noqa: E731
+    t, ended = 0.0, None
+    for _ in range(60):
+        seg.push(block(-66), t); t += BLOCK / SAMPLE_RATE
+    for _ in range(speech_blocks):
+        seg.push(block(-40), t); t += BLOCK / SAMPLE_RATE
+    t_speech_end = t
+    for _ in range(silence_blocks):
+        was = seg.in_speech
+        seg.push(block(-66), t); t += BLOCK / SAMPLE_RATE
+        if was and not seg.in_speech and ended is None:
+            ended = t - t_speech_end
+    return ended
+
+
+def test_turn_ends_sooner_once_a_whole_command_was_heard():
+    from canvas_app.speech.audio import NoiseMeter, UtteranceSegmenter
+    out = []
+    seg = UtteranceSegmenter(out.append, NoiseMeter())
+    slow = _run_segmenter(seg, 40)
+    seg = UtteranceSegmenter(out.append, NoiseMeter())
+    seg.early_end = lambda: True                           # live words: "inspect blade seven"
+    fast = _run_segmenter(seg, 40)
+    assert len(out) == 2 and 0.42 < slow < 0.5 and 0.27 < fast < 0.33
+    seg = UtteranceSegmenter(out.append, NoiseMeter())
+    seg.early_end = lambda: 1 / 0                          # a failing judge never breaks speech input
+    assert 0.42 < _run_segmenter(seg, 40) < 0.5
+
+
+def test_sounds_complete_only_for_whole_plain_commands():
+    u = SpeechUnderstanding([CommandSpec("inspect", synonyms=("check", "look at")),
+                             CommandSpec("mark", synonyms=("flag",)),
+                             CommandSpec("next_step", needs_target=False, synonyms=("next step",))])
+    tg = [Target(f"blade_{i}", f"Fan blade {i}", 0.1, 0.5) for i in range(1, 19)]
+    assert u.sounds_complete("inspect fan blade seven", tg)
+    assert u.sounds_complete("hey nova next step", tg)
+    assert u.sounds_complete("mark this", tg)
+    assert not u.sounds_complete("inspect fan blade", tg)           # number still coming
+    assert not u.sounds_complete("inspect", tg)
+    assert not u.sounds_complete("what is wrong with blade seven", tg)
+    assert not u.sounds_complete("so i was telling him about the blade", tg)
+    assert not u.sounds_complete("yes", tg)                          # nothing was asked
+    assert u.sounds_complete("yes", tg, pending_question=True)
+
+
+def test_whisper_prompt_is_a_sentence_not_a_word_list():
+    from canvas_app.maintenance.scenario import asr_prompt
+    from canvas_app.speech.asr import WhisperASR
+    p = asr_prompt("Nova")
+    assert p.startswith("Hey Nova,") and "fan blade" in p and p.endswith(".")
+    assert asr_prompt("iris").startswith("Hey Iris,")
+    asr = object.__new__(WhisperASR)
+    asr.set_vocabulary(["blade", "bolt"], p)
+    assert asr.prompt == p
+    asr.set_vocabulary(["blade", "bolt"])                   # no sentence given: still a sentence
+    assert asr.prompt.endswith(".") and "blade" in asr.prompt

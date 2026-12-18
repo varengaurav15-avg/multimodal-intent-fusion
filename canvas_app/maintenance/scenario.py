@@ -23,7 +23,8 @@ N_BLADES, N_BOLTS, N_EGT, N_CONNECTORS = 18, 12, 4, 6
 
 COMMANDS: List[CommandSpec] = [
     CommandSpec("inspect", description="look closely at a part, show its details and live sensor data",
-                synonyms=("check", "look at", "show me", "examine", "zoom in on", "what about", "focus on")),
+                synonyms=("check", "look at", "show me", "examine", "zoom in on", "what about", "focus on",
+                          "go to", "open", "select", "pick", "find", "show")),
     CommandSpec("remove", description="remove / take out a part", confirm_if_gesture_only=True,
                 synonyms=("take out", "get rid of", "delete", "bin", "detach", "pull out", "take off")),
     CommandSpec("replace", description="install a new part in place of this one",
@@ -52,7 +53,11 @@ COMMANDS: List[CommandSpec] = [
 ]
 
 GESTURE_TO_COMMAND = {"swipe_down": "remove", "peace": "mark", "loop": "inspect", "swipe_left": "undo",
-                      "fist": "reset", "pinch_drag": "explode"}
+                      "fist": "reset"}
+# Pinch (the trained "pinch_drag" class) is a TAP: it selects the part under the cursor (or the locked
+# part), or presses the action chip under the cursor. It used to mean "exploded view", so every pinch
+# a user made to pick something exploded the engine (11 Dec). Exploded view: voice or the view buttons.
+TAP_GESTURE = "pinch_drag"
 TARGET_COMMANDS = {"inspect", "remove", "replace", "tighten", "mark"}
 
 
@@ -199,6 +204,19 @@ def catalog() -> Dict[str, object]:
             "tools": [asdict(t) for t in TOOLS]}
 
 
+# Whisper context prompt: a few natural sentences that use the scene's words. Measured on 20 held-out
+# phrases in noise (10 Dec): 0% word errors vs 2.5% with a plain word list as hotwords (which made it
+# much worse on quiet speech: 47-107% WER), at the same ~190 ms. Keep it sentence-like and short.
+ASR_PROMPT = ("Hey Nova, inspect fan blade 7 on the TF-1 engine. Remove EGT probe 3 and check vibration sensor 2. "
+              "Tighten fan case bolt 4, then tighten connector 2. Go to EGT probe 2. Mark this. Replace the HP turbine, the LP turbine and the combustor. "
+              "Show me the booster compressor, harness connector 5, the spinner, the inlet cowl and the exhaust cone. "
+              "Next step. Undo.")
+
+
+def asr_prompt(assistant_name: str = "Nova") -> str:
+    return ASR_PROMPT.replace("Nova", assistant_name.strip().title() or "Nova")
+
+
 def vocabulary() -> List[str]:
     words = set()
     for c in COMMANDS:
@@ -292,8 +310,12 @@ class WorkOrder:
         lines = [f"Work order {self.id} on TF-1 demo engine (fictional data)."]
         for f in self.faults:
             i = self.step[f.part]
-            state = "done" if i >= len(f.procedure) else f"step {i + 1}/{len(f.procedure)}: {f.procedure[i]['text']}"
-            lines.append(f"- {PARTS[f.part].name}: {f.title} ({f.severity}). {f.finding} Status: {state}.")
+            state = ("all steps done" if i >= len(f.procedure)
+                     else f"now at step {i + 1}/{len(f.procedure)}: {f.procedure[i]['text']}")
+            done = "; ".join(st["text"] for st in f.procedure[:i])
+            lines.append(f"- {PARTS[f.part].name}: {f.title} ({f.severity}). Original finding: {f.finding} "
+                         f"Steps already DONE: {done or 'none yet'}. Status: {state}. "
+                         f"Part status: {self.status.get(f.part, 'ok')}.")
         if self.selected:
             lines.append(f"Currently selected: {PARTS[self.selected].name}.")
         step = self.current_step()
@@ -393,6 +415,31 @@ class WorkOrder:
 
     def add_note(self, part: Optional[str], text: str, user: str) -> None:
         self.notes.append({"t": time.strftime("%H:%M:%S"), "part": part or "", "user": user, "text": text})
+
+    # ------------------------------------------------------------------ saved job (survives a restart)
+    SAVE_VERSION = 1
+
+    def to_json(self) -> Dict[str, object]:
+        return {"version": self.SAVE_VERSION, "id": self.id, "started": self.started, **self._snapshot(),
+                "history": [asdict(a) for a in self.history]}
+
+    def from_json(self, d: Dict[str, object]) -> bool:
+        """Restore a saved job. False (and nothing changed) if it doesn't fit this scenario."""
+        try:
+            if d.get("version") != self.SAVE_VERSION:
+                return False
+            status = dict(d["status"])                                   # type: ignore[arg-type]
+            step = {k: int(v) for k, v in dict(d["step"]).items()}       # type: ignore[arg-type]
+            if set(status) != set(PARTS) or set(step) != {f.part for f in self.faults}:
+                return False
+            history = [Action(**a) for a in d.get("history", [])]       # type: ignore[union-attr]
+            self._restore({"status": status, "step": step, "active": d["active"], "exploded": bool(d["exploded"]),
+                           "notes": list(d["notes"]), "signoffs": list(d["signoffs"]),  # type: ignore[arg-type]
+                           "selected": d.get("selected")})
+            self.id, self.started, self.history = str(d["id"]), str(d["started"]), history
+            return True
+        except Exception:  # noqa: BLE001 - a damaged file means a fresh job, never a crash
+            return False
 
     def state(self) -> Dict[str, object]:
         faults = []

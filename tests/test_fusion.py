@@ -117,7 +117,10 @@ def test_toggle_cooldown_and_position():
     assert t.on_wave(1.0, 0.3, True, 0.9) and t.on
     assert not t.on_wave(1.5, 0.3, True, 0.9)          # cooldown
     assert not t.on_wave(5.0, 0.9, True, 0.9)          # hand low (not near face)
-    assert t.on_wave(5.0, 0.3, True, 0.9) and not t.on
+    assert not t.on_wave(5.0, 0.3, True, 0.9) and t.on    # a wave never switches it off (11 Dec)
+    t.set(False, 6.0)
+    assert not t.on_wave(6.5, 0.3, True, 0.9)          # cooldown after the UI switch too
+    assert t.on_wave(8.0, 0.3, True, 0.9) and t.on
 
 
 def test_intent_rule():
@@ -149,3 +152,58 @@ def test_silent_modality_does_not_dilute():
     d = e.decide(evid, TARGETS)
     assert d.kind == "execute" and d.best.candidate.target == "circle"
     assert d.best.p["voice"] == pytest.approx(d.best.p["gesture"], abs=1e-6)   # defers to the pointer
+
+
+# ---------------------------------------------------------------- new equation (10 Dec spec)
+TIER_CMDS = [CommandSpec("mark"), CommandSpec("remove", confirm_if_gesture_only=True),
+             CommandSpec("inspect")]
+APART = [Target("a", "a", 0.2, 0.5, 0.03), Target("b", "b", 0.8, 0.5, 0.03)]     # far apart: F ~ 0
+
+
+def test_risk_tiers_need_a_clearer_win_for_high_risk_commands():
+    e = ScoringEngine(TIER_CMDS, EngineConfig())
+    split = {"a": 0.56, "b": 0.44}                       # lead 0.12: enough for SAFE (0.08), not HIGH (0.15)
+    d = e.decide({"voice": ev("voice", {"mark": 1.0}, split)}, APART)
+    assert d.kind == "execute" and d.lam == 0.06 and d.extra["tier"] == "safe"
+    d = e.decide({"voice": ev("voice", {"remove": 1.0}, split)}, APART)
+    assert d.kind == "clarify" and d.reason == "top two too close" and d.lam == 0.12
+    assert d.extra["tier"] == "high" and d.extra["min_score"] == 0.32
+    # unknown command (generic sets): old single values
+    assert EngineConfig().tier("delete") == ("default", 0.10, 0.20, 0.10)
+
+
+def test_lambda_is_per_command():
+    crowd = [Target("a", "a", 0.50, 0.5, 0.03), Target("b", "b", 0.56, 0.5, 0.03)]
+    e = ScoringEngine(TIER_CMDS, EngineConfig())
+    f = compute_friction(crowd)["a"]
+    d1 = e.decide({"voice": ev("voice", {"mark": 1.0}, {"a": 1.0})}, crowd)
+    d2 = e.decide({"voice": ev("voice", {"remove": 1.0}, {"a": 1.0})}, crowd)
+    assert d1.best.score == pytest.approx(1.0 - 0.06 * f, abs=1e-6)
+    assert d2.best.score == pytest.approx(1.0 - 0.12 * f, abs=1e-6)
+
+
+def test_signal_gate_asks_to_repeat():
+    e = ScoringEngine(TIER_CMDS, EngineConfig())
+    d = e.decide({"voice": ev("voice", {"mark": 1.0}, {"a": 1.0}, q=0.4)}, APART)   # u = 0.5 * 0.4 = 0.20
+    assert d.kind == "ignore" and d.reason == "signal too weak" and d.extra["ask"] == "repeat"
+    assert d.extra["signal"] == pytest.approx(0.20)
+    d = e.decide({"voice": ev("voice", {"mark": 1.0}, {"a": 1.0}, q=0.6)}, APART)   # u = 0.30
+    assert d.kind == "execute"
+
+
+def test_inputs_out_of_step_in_time_count_less():
+    from canvas_app.fusion.engine import time_factor
+    assert time_factor(0.0, 0.8, 0.8) == pytest.approx(0.6065, abs=1e-4)          # one sigma_t away
+    assert time_factor(None, 3.0, 0.8) == 1.0                                      # unknown time: no penalty
+    e = ScoringEngine(TIER_CMDS, EngineConfig())
+    voice = ModalityEvidence("voice", {"mark": 1.0}, None, 1.0, True, t=0.0)        # "mark this" at t_ref
+    ptr_now = ModalityEvidence("gesture", None, {"a": 1.0}, 1.0, True, t=0.0)
+    ptr_late = ModalityEvidence("gesture", None, {"a": 1.0}, 1.0, True, t=1.6)
+    d_now = e.decide({"voice": voice, "gesture": ptr_now}, APART, t_ref=0.0)
+    d_late = e.decide({"voice": voice, "gesture": ptr_late}, APART, t_ref=0.0)
+    assert d_now.weights["gesture"] == pytest.approx(0.3 / 0.8)
+    assert d_late.weights["gesture"] < d_now.weights["gesture"]
+    assert d_late.extra["time_factor"]["gesture"] == pytest.approx(0.1353, abs=1e-3)   # exp(-2)
+    # a gesture alone, long after the moment referred to, is not enough to act on
+    late_alone = ModalityEvidence("gesture", {"mark": 1.0}, {"a": 1.0}, 1.0, True, t=2.0)
+    assert e.decide({"gesture": late_alone}, APART, t_ref=0.0).reason == "signal too weak"

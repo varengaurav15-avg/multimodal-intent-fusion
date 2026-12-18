@@ -160,13 +160,15 @@ def create_app(opts: Optional[RuntimeOptions] = None, runtime: Optional[Runtime]
         elif kind == "resolve":
             rt.ui_resolve(str(msg.get("action")), msg.get("index"))
         elif kind == "command":
-            rt.ui_command(str(msg.get("command")), msg.get("target"))
+            rt.ui_command(str(msg.get("command")), msg.get("target"), str(msg.get("how") or "ui"))
         elif kind == "toggle":
             rt.set_toggle(bool(msg.get("on")))
         elif kind == "wake":               # the user tapped the assistant's orb: same as "Hey Nova"
             rt.ui_wake()
         elif kind == "speaking":           # UI text-to-speech started/stopped: ignore our own voice
             rt.set_speaking(bool(msg.get("on")))
+        elif kind == "location":           # the browser's location after the user allowed it, or a refusal
+            rt.set_location(msg.get("lat"), msg.get("lon"), bool(msg.get("denied")))
         elif kind == "proactive":          # UI switch: may the assistant speak up on its own?
             rt.set_proactive(bool(msg.get("on")), announce=False)
         elif kind == "text":
@@ -183,7 +185,8 @@ def create_app(opts: Optional[RuntimeOptions] = None, runtime: Optional[Runtime]
         und = rt.speech.understanding if rt.speech is not None else SpeechUnderstanding(rt.engine.commands.values())
         tr = Transcript(text=text, confidence=1.0, model="typed")
         interp = und.interpret(tr, rt.targets(), rt.work.context_text(), rt.pending is not None,
-                               use_llm=rt.speech is not None)
+                               use_llm=rt.speech is not None,
+                               agent=rt.assistant.agent_mode and rt.speech is not None and rt.mode == "demo")
         interp.source = f"typed/{interp.source}"
         rt.inject_speech(interp)
 
@@ -341,6 +344,7 @@ def create_app(opts: Optional[RuntimeOptions] = None, runtime: Optional[Runtime]
         if part is not None and part not in PARTS:
             raise HTTPException(400, "unknown part")
         rt.work.add_note(part, text, rt.user.name)
+        rt.save_job()
         rt.emit("workorder", **rt.work.state())
         return {"ok": True}
 
@@ -348,8 +352,10 @@ def create_app(opts: Optional[RuntimeOptions] = None, runtime: Optional[Runtime]
     def reset_workorder() -> Dict[str, Any]:
         """Setup-screen reset (between rehearsals). The in-scene 'reset' command is operator-only."""
         rt.work.reset_state()
+        rt.save_job()
         rt.proactive.reset()
         rt.assistant.reset()
+        rt.forget_visitor()                  # the last person's reminders and "it" go too
         rt.emit("workorder", **rt.work.state())
         return {"ok": True}
 
@@ -430,11 +436,25 @@ def main() -> None:
     ap.add_argument("--whisper-model", default="large-v3-turbo")
     ap.add_argument("--gesture-model", default=None)
     ap.add_argument("--no-faceid", action="store_true")
+    ap.add_argument("--no-cloud", action="store_true",
+                    help="Nova uses only the local model (no Claude in the cloud, nothing leaves the laptop)")
+    ap.add_argument("--always-listening", action="store_true",
+                    help="act on all speech, not only after \"Hey Nova\" (old behaviour)")
+    ap.add_argument("--no-learning", action="store_true",
+                    help="do not learn from use (no gesture clips, outcomes or misheard words are kept)")
+    ap.add_argument("--fresh-job", action="store_true",
+                    help="start a new work order instead of resuming the saved one (data/workorder.json)")
     args = ap.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
     opts = RuntimeOptions(camera=not args.no_camera, speech=not args.no_speech, use_llm=not args.no_llm,
                           use_whisper=not args.no_whisper, whisper_model=args.whisper_model,
-                          gesture_model=args.gesture_model, face_id=not args.no_faceid)
+                          gesture_model=args.gesture_model, face_id=not args.no_faceid,
+                          wake_word=not args.always_listening, cloud=not args.no_cloud,
+                          learning=not args.no_learning)
+    job = Path(__file__).resolve().parents[2] / "data" / "workorder.json"
+    if args.fresh_job and job.is_file():
+        job.unlink()
+    opts.job_file = job
     import uvicorn
     print(f"\n  Open http://{args.host}:{args.port}  in Chrome or Edge\n")
     uvicorn.run(create_app(opts), host=args.host, port=args.port, log_level="warning")

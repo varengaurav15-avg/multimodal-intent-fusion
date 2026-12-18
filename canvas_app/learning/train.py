@@ -6,7 +6,8 @@ Examples (from the project folder):
     python -m canvas_app.learning.train --model cnn --init models/pretrained/cnn_hagrid.pt
 
 Evaluation is leave-one-person-out (LOPO): for each participant P, train on everyone else
-and test on P. Inside each fold one training participant is held out as validation, used to
+and test on P. Inside each fold one training participant is held out as validation (with fewer
+than 4 participants: 20% of every training person's takes instead, see split_holdout), used to
   1. pick the best epoch (early stopping),
   2. fit a temperature so confidence scores are honest (temperature scaling),
   3. pick the confidence threshold tau: the lowest value that keeps false activations on
@@ -34,6 +35,7 @@ import argparse
 import copy
 import json
 import math
+import re
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -45,6 +47,7 @@ from torch import nn
 from torch.utils.data import DataLoader
 
 from canvas_app.common.vocabulary import ALL_CLASSES, NON_COMMAND
+from canvas_app.learning import augment as augment_module
 from canvas_app.learning.dataset import Clip, ClipDataset, class_weights, load_clips, summary
 from canvas_app.learning.features import N_CHANNELS, N_JOINTS, T_FRAMES
 from canvas_app.learning.models import MODELS, GestureModel, build_model, count_parameters
@@ -224,6 +227,47 @@ def calibrate(model: nn.Module, val: Sequence[Clip], max_far: float) -> Tuple[fl
     return temperature, tau
 
 
+# ------------------------------------------------------------------ validation split
+# With few participants a whole held-out validation person leaves too little to train on (3 people:
+# each fold would learn from ONE person). Below this many people, validation is instead a share of
+# every training person's takes.
+VAL_PERSON_MIN_USERS = 4
+HOLDOUT_FRACTION = 0.2
+
+
+def take_group(c: Clip) -> str:
+    """Clips that must stay on the same side of a split: a take and its live-length crops; for
+    'none', windows sliced from the same recording session (neighbours overlap in time)."""
+    parent = c.path.split("@")[0]
+    if ALL_CLASSES[c.label] != NON_COMMAND:
+        return parent
+    p = Path(parent)
+    m = re.match(r"^(P\d+_S\d+_\d{8}_\d{4})", p.stem)     # imported teammate data: per minute
+    if m:
+        return str(p.parent / m.group(1))
+    return str(p.parent / re.sub(r"_\d+$", "", p.stem))    # our 'none' sessions: <stamp>_<hand>_NNN
+
+
+def split_holdout(clips: Sequence[Clip], fraction: float = HOLDOUT_FRACTION,
+                  seed: int = 0) -> Tuple[List[Clip], List[Clip]]:
+    """(train, val): `fraction` of every person's take groups per class goes to validation
+    (at least one group when the person has 3 or more for that class)."""
+    rng = np.random.default_rng(seed)
+    groups: Dict[Tuple[str, int], set] = {}
+    for c in clips:
+        groups.setdefault((c.user, c.label), set()).add(take_group(c))
+    held: set = set()
+    for key in sorted(groups):
+        names = sorted(groups[key])
+        if len(names) < 3:
+            continue
+        rng.shuffle(names)
+        held.update(names[:max(1, int(round(fraction * len(names))))])
+    train = [c for c in clips if take_group(c) not in held]
+    val = [c for c in clips if take_group(c) in held]
+    return train, val
+
+
 # ------------------------------------------------------------------ LOPO
 def lopo(name: str, clips: Sequence[Clip], cfg: TrainConfig, init: Optional[Path] = None,
          extra: Sequence[Clip] = ()) -> Dict:
@@ -236,10 +280,15 @@ def lopo(name: str, clips: Sequence[Clip], cfg: TrainConfig, init: Optional[Path
     all_probs, all_labels = [], []
     for i, test_user in enumerate(users):
         rest = [u for u in users if u != test_user]
-        val_user = rest[i % len(rest)]
-        train = [c for c in clips if c.user not in (test_user, val_user) and (cfg.crops or not c.crop)]
+        if len(users) >= VAL_PERSON_MIN_USERS:
+            val_user = rest[i % len(rest)]
+            train = [c for c in clips if c.user not in (test_user, val_user) and (cfg.crops or not c.crop)]
+            val = [c for c in clips if c.user == val_user]
+        else:
+            val_user = f"{int(HOLDOUT_FRACTION * 100)}% of {'+'.join(rest)}"
+            train, val = split_holdout([c for c in clips if c.user != test_user], seed=cfg.seed + i)
+            train = [c for c in train if cfg.crops or not c.crop]
         train += list(extra)
-        val = [c for c in clips if c.user == val_user]
         test = [c for c in clips if c.user == test_user and not c.crop]
         print(f"  fold {i + 1}/{len(users)}: test={test_user} val={val_user} train={len(train)} clips")
         t0 = time.time()
@@ -263,10 +312,35 @@ def lopo(name: str, clips: Sequence[Clip], cfg: TrainConfig, init: Optional[Path
     mean = {k: float(np.nanmean([f.get(k, np.nan) for f in folds])) for k in keys}
     std = {k: float(np.nanstd([f.get(k, np.nan) for f in folds])) for k in keys}
     pooled_p, pooled_y = np.concatenate(all_probs), np.concatenate(all_labels)
+    floor, at_floor = best_tau_floor(folds)
+    if at_floor:
+        print(f"  best confidence floor for strangers: {floor:.2f}  -> live recall {at_floor['live_recall']:.3f}  "
+              f"wrong {at_floor['live_wrong']:.3f}  false fire {at_floor['live_false_fire']:.3f}  "
+              f"score {at_floor['live_score']:.3f}")
     return {"model": name, "parameters": count_parameters(build_model(name, NUM_CLASSES)),
             "pretrained_from": str(init) if init else None, "extra_clips": len(extra), "config": cfg.__dict__,
-            "mean": mean, "std": std, "folds": folds,
+            "mean": mean, "std": std, "folds": folds, "tau_floor": floor, "at_tau_floor": at_floor,
             "confusion_pooled": confusion(pooled_p, pooled_y), "classes": ALL_CLASSES}
+
+
+# tau is calibrated on validation takes of people the model trained on, so for a stranger it tends
+# to be too low (more false fires). Each fold also replays its held-out person with tau raised to
+# these floors; the floor that scores best across held-out people is used for the final model.
+TAU_FLOORS = (0.0, 0.5, 0.6, 0.7, 0.8, 0.85, 0.9, 0.95, 0.97, 0.98)
+
+
+def best_tau_floor(folds: Sequence[Dict]) -> Tuple[float, Dict[str, float]]:
+    """(floor, mean live metrics at it): highest mean live_score over folds; ties go to the higher floor."""
+    best: Tuple[float, Dict[str, float]] = (0.0, {})
+    best_score = -math.inf
+    for floor in TAU_FLOORS:
+        rows = [f["live_sweep"][f"{floor:.2f}"] for f in folds if "live_sweep" in f]
+        if not rows:
+            continue
+        mean = {k: float(np.nanmean([r[k] for r in rows])) for k in rows[0]}
+        if mean["live_score"] >= best_score - 1e-9:
+            best, best_score = (floor, mean), mean["live_score"]
+    return best
 
 
 LIVE_KEYS = ["live_recall", "live_wrong", "live_miss", "live_false_fire", "live_score",
@@ -282,7 +356,15 @@ def live_scores(model: GestureModel, test: Sequence[Clip], temperature: float, t
         return {}
     batch = live_eval.torch_batch_runner(model)
     rec = GestureRecognizer.from_runner(live_eval.single_runner(batch), ALL_CLASSES, temperature, tau)
-    out = dict(live_eval.live_metrics(rec, raws, batch))
+    outputs = live_eval.record_outputs(rec, raws, batch)    # model run once, reused for every tau
+    out = dict(live_eval.live_metrics(rec, raws, batch, outputs))
+    sweep = {}
+    for floor in TAU_FLOORS:                 # the same replay with a raised confidence floor
+        rec.tau = max(tau, floor)
+        sm = live_eval.live_metrics(rec, raws, batch, outputs)
+        sweep[f"{floor:.2f}"] = {k: sm[k] for k in ("live_recall", "live_wrong", "live_false_fire", "live_score")}
+    rec.tau = tau
+    out["live_sweep"] = sweep
     setup, rest = live_eval.personal_split(test)
     protos = live_eval.prototypes_from(rec, setup) if setup else None
     rest_raws = [c.raw for c in rest if c.raw is not None]
@@ -319,16 +401,25 @@ def export_onnx(model: GestureModel, path: Path) -> None:
 
 
 def train_final(name: str, clips: Sequence[Clip], cfg: TrainConfig, out_dir: Path,
-                init: Optional[Path] = None, extra: Sequence[Clip] = ()) -> Dict:
+                init: Optional[Path] = None, extra: Sequence[Clip] = (), tau_floor: float = 0.0) -> Dict:
     users = sorted({c.user for c in clips})
-    val_user = users[-1]
-    train = [c for c in clips if c.user != val_user and (cfg.crops or not c.crop)] + list(extra)
-    val = [c for c in clips if c.user == val_user]
-    print(f"  final model: train on {len(users) - 1} users, calibrate on {val_user}")
+    if len(users) >= VAL_PERSON_MIN_USERS:
+        val_user = users[-1]
+        train = [c for c in clips if c.user != val_user and (cfg.crops or not c.crop)]
+        val = [c for c in clips if c.user == val_user]
+        print(f"  final model: train on {len(users) - 1} users, calibrate on {val_user}")
+    else:
+        val_user = f"{int(HOLDOUT_FRACTION * 100)}% of every user's takes"
+        train, val = split_holdout(clips, seed=cfg.seed)
+        train = [c for c in train if cfg.crops or not c.crop]
+        print(f"  final model: train on {len(users)} users, calibrate on {val_user}")
+    train += list(extra)
     model = train_model(name, train, val, cfg, init=init)
     temperature, tau = calibrate(model, val, cfg.max_far)
+    calibrated_tau, tau = tau, max(tau, tau_floor)
     return save_model(name, model, temperature, tau, out_dir, {
         "trained_users": users, "calibration_user": val_user, "max_far": cfg.max_far,
+        "calibrated_tau": calibrated_tau, "tau_floor": tau_floor,
         "extra_clips": len(extra), "crops": cfg.crops, "pretrained_from": str(init) if init else None})
 
 
@@ -344,6 +435,15 @@ def save_model(name: str, model: GestureModel, temperature: float, tau: float, o
     (out_dir / f"{name}.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
     print(f"  saved {out_dir / (name + '.onnx')}  (temperature {temperature:.2f}, tau {tau:.2f})")
     return meta
+
+
+def extra_specs(specs: Sequence[str], default_cap: int) -> List[Tuple[Path, int]]:
+    """'folder' or 'folder:N' (N = max clips per class from that folder) -> [(folder, cap)]."""
+    out = []
+    for spec in specs:
+        head, _, tail = str(spec).rpartition(":")
+        out.append((Path(head), int(tail)) if head and tail.isdigit() else (Path(spec), default_cap))
+    return out
 
 
 def cap_per_class(clips: Sequence[Clip], cap: int, seed: int = 0) -> List[Clip]:
@@ -384,15 +484,22 @@ def main(argv: Optional[List[str]] = None) -> None:
     p.add_argument("--max-far", type=float, default=TrainConfig.max_far)
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--threads", type=int, default=0, help="CPU threads for PyTorch (0 = default)")
-    p.add_argument("--extra", type=Path, default=None,
-                   help="extra clips added to TRAINING only (e.g. data/clips_jester/train)")
-    p.add_argument("--extra-cap", type=int, default=1500, help="max extra clips per class")
+    p.add_argument("--extra", nargs="*", default=None,
+                   help="extra clip folders added to TRAINING only, each optionally with its own cap per "
+                        "class: data/clips_jester/train:400 data/clips_hagrid:1500")
+    p.add_argument("--extra-cap", type=int, default=1500, help="max extra clips per class (folders without :N)")
+    p.add_argument("--tau-floor", type=float, default=0.0,
+                   help="final model: minimum confidence threshold (select_best passes the LOPO-best floor)")
+    p.add_argument("--aug-basic", action="store_true",
+                   help="old augmentation only (no finger lengths / foreshortening / wander): ablation")
     p.add_argument("--tag", default="", help="suffix for result files (ablations)")
     p.add_argument("--no-crops", action="store_true",
                    help="train on whole clips only (ablation; default adds live-length 1.0 s windows)")
     a = p.parse_args(argv)
     if a.threads:
         torch.set_num_threads(a.threads)
+    if a.aug_basic:
+        augment_module.STRANGER = False     # DataLoader runs in this process (no workers), so this holds
 
     # crops are always loaded (validation/calibration should look like live input); --no-crops
     # only removes them from TRAINING. Raw landmarks are kept for the live replay scoring.
@@ -404,9 +511,10 @@ def main(argv: Optional[List[str]] = None) -> None:
         raise SystemExit(f"No clips found under {a.data}")
     cfg = TrainConfig(epochs=a.epochs, max_far=a.max_far, seed=a.seed, crops=not a.no_crops)
     extra: List[Clip] = []
-    if a.extra:
-        extra = cap_per_class(load_clips(a.extra)[0], a.extra_cap, a.seed)
-        print(f"Extra training clips from {a.extra}: {len(extra)} (max {a.extra_cap} per class)")
+    for folder, cap in extra_specs(a.extra or [], a.extra_cap):
+        got = cap_per_class(load_clips(folder)[0], cap, a.seed)
+        print(f"Extra training clips from {folder}: {len(got)} (max {cap} per class)")
+        extra += got
     print(f"Device: {DEVICE}" + (f" ({torch.cuda.get_device_name(0)})" if DEVICE.type == "cuda" else ""))
     names = sorted(MODELS) if a.model == "all" else [a.model]
     results = []
@@ -414,14 +522,15 @@ def main(argv: Optional[List[str]] = None) -> None:
         init = Path(str(a.init).format(model=name)) if a.init else None
         print(f"\n=== {name} ===")
         if a.final:
-            train_final(name, clips, cfg, a.out, init, extra)
+            train_final(name, clips, cfg, a.out, init, extra, a.tau_floor)
             continue
         r = lopo(name, clips, cfg, init, extra)
         a.results.mkdir(parents=True, exist_ok=True)
         tag = a.tag or (("_pretrained" if init else "") + ("_extra" if extra else ""))
         # everything select_best needs to re-train this exact recipe as the final model
         r["recipe"] = {"tag": tag, "init": str(a.init) if a.init else None,
-                       "extra": str(a.extra) if a.extra else None, "extra_cap": a.extra_cap,
+                       "extra": (a.extra if len(a.extra) > 1 else a.extra[0]) if a.extra else None,
+                       "extra_cap": a.extra_cap, "aug_basic": a.aug_basic,
                        "crops": cfg.crops, "epochs": a.epochs}
         (a.results / f"{name}{tag}_lopo.json").write_text(json.dumps(r, indent=2), encoding="utf-8")
         results.append(r)

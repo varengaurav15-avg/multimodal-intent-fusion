@@ -6,7 +6,12 @@ import { MODALITY_COLOR, MODALITY_LABEL, fmt, phrase } from "../lib/names";
 import type { CandidateScore, DecisionEvent } from "../lib/types";
 
 /* The fusion equation, replayed term by term for every decision:
-   Score(i) = G_toggle · I_intent · [ Σ_k w_k · P_k(i) − λ · F(i) ]                         */
+   Score(c,p) = G_toggle · I_intent · [ Σ_k w̃_k(t) · P_k(c,p) − λ_c · F(p) ]
+   u_k = w_k · r_k · exp(−(t_ref − t_k)² / 2σ_t²),  w̃_k = u_k / Σu,  signal gate Σu ≥ τ_signal
+   λ_c, Min_c, Margin_c from the command's risk tier (safe / high).                              */
+
+const TIER_LABEL: Record<string, string> = { safe: "Safe", high: "High risk", default: "Default" };
+const SUB: Record<string, string> = { voice: "voice", gesture: "hand", gaze: "gaze" };
 
 const MODS = ["voice", "gesture", "gaze"] as const;
 const STEP = 0.14;           // seconds between revealed terms ("playing" the equation)
@@ -53,17 +58,17 @@ function Formula({ d }: { d: DecisionEvent | null }) {
     transition: { delay: i * STEP, duration: 0.6 },
   });
   return (
-    <div className="formula" aria-label="Score equals G toggle times I intent times the sum of weighted input probabilities minus lambda times friction">
-      <motion.span {...lit(6)} className="f-score">Score<i>(i)</i></motion.span>
+    <div className="formula" aria-label="Score of command c on part p equals G toggle times I intent times the sum of time-weighted input probabilities minus the command's lambda times crowding">
+      <motion.span {...lit(6)} className="f-score">Score<i>(c,p)</i></motion.span>
       <span className="f-op">=</span>
       <motion.span {...lit(0)}>G<sub>toggle</sub></motion.span>
       <span className="f-op">·</span>
       <motion.span {...lit(0)}>I<sub>intent</sub></motion.span>
       <span className="f-op">·</span>
       <span className="f-br">[</span>
-      <motion.span {...lit(2)}><span className="f-sum">Σ</span><sub>k</sub> w<sub>k</sub> P<sub>k</sub><i>(i)</i></motion.span>
+      <motion.span {...lit(2)}><span className="f-sum">Σ</span><sub>k</sub> w̃<sub>k</sub><i>(t)</i> P<sub>k</sub><i>(c,p)</i></motion.span>
       <span className="f-op">−</span>
-      <motion.span {...lit(4)}>λ F<i>(i)</i></motion.span>
+      <motion.span {...lit(4)}>λ<sub>c</sub> F<i>(p)</i></motion.span>
       <span className="f-br">]</span>
     </div>
   );
@@ -95,6 +100,11 @@ function Breakdown({ d }: { d: DecisionEvent }) {
   const best = d.best, run = d.runner_up;
   const gatesClosed = G * I === 0;
   const present = MODS.filter((k) => d.info?.evidence?.[k] || (d.weights?.[k] ?? 0) > 0);
+  const x = d.extra ?? {};
+  const signal = x.signal, sigMin = x.signal_min ?? 0.25;
+  const weak = d.reason === "signal too weak";
+  const tier = x.tier ?? "default";
+  const minC = x.min_score ?? 0.2;
   return (
     <div className="eq-breakdown">
       {/* 1. inputs heard */}
@@ -114,7 +124,7 @@ function Breakdown({ d }: { d: DecisionEvent }) {
       {/* 3. weights */}
       {!gatesClosed && (
         <Row i={2} className="eq-weights">
-          <div className="eq-label">w<sub>k</sub> <span className="tiny">trust × quality</span></div>
+          <div className="eq-label"><span>w̃<sub>k</sub>(t)</span> <span className="tiny">trust × reliability × timing</span></div>
           <div className="wbars">
             {MODS.map((k) => {
               const w = d.weights?.[k] ?? 0;
@@ -124,11 +134,29 @@ function Breakdown({ d }: { d: DecisionEvent }) {
                   <div className="wbar-top"><span>{MODALITY_LABEL[k]}</span><Num v={w} delay={2 * STEP} /></div>
                   <div className="wbar-track"><motion.i style={{ background: MODALITY_COLOR[k] }} initial={{ width: 0 }}
                     animate={{ width: `${w * 100}%` }} transition={{ delay: 2 * STEP, type: "spring", stiffness: 140, damping: 20 }} /></div>
-                  {q !== undefined && <div className="tiny mono">q {fmt(q)}</div>}
+                  {q !== undefined && (
+                    <div className="tiny mono">
+                      r {fmt(q)}
+                      {x.time_factor?.[k] !== undefined && x.time_factor[k] < 0.995 && (
+                        <span className="wbar-dt"> · t×{fmt(x.time_factor[k])}</span>
+                      )}
+                    </div>
+                  )}
                 </div>
               );
             })}
           </div>
+          {signal !== undefined && (
+            <div className={`signal ${weak ? "short" : "ok"}`}>
+              <span className="eq-label">Σu <span className="tiny">signal</span></span>
+              <div className="margin-track">
+                <motion.i initial={{ width: 0 }} animate={{ width: `${Math.min(1, signal / 1) * 100}%` }}
+                  transition={{ delay: 2.5 * STEP, type: "spring", stiffness: 140, damping: 22 }} className={weak ? "short" : "ok"} />
+                <span className="margin-mark" style={{ left: `${Math.min(1, sigMin) * 100}%` }} />
+              </div>
+              <span className="mono eq-margin-num">{fmt(signal)} {weak ? "<" : "≥"} {fmt(sigMin)}</span>
+            </div>
+          )}
         </Row>
       )}
 
@@ -157,8 +185,10 @@ function Breakdown({ d }: { d: DecisionEvent }) {
       {/* 6. outcome */}
       <Row i={6} className={`eq-outcome tone-${OUTCOME[d.kind]?.tone ?? "plain"}`}>
         <span className="eq-outcome-kind">{OUTCOME[d.kind]?.label ?? d.kind}</span>
-        <span className="eq-outcome-what">{best && d.kind !== "ignore" ? phrase(best.command, best.target, best.target_name) : ""}</span>
-        <span className="eq-outcome-why">{d.reason}</span>
+        <span className="eq-outcome-what">{best && d.kind !== "ignore" ? phrase(best.command, best.target, best.target_name) : ""}
+          {best && <span className={`tier-chip t-${tier}`}>{TIER_LABEL[tier] ?? tier} · Min {fmt(minC)} · Margin {fmt(x.required_margin ?? d.margin)}</span>}
+        </span>
+        <span className="eq-outcome-why">{weak ? "signal too weak: say or show it again" : d.reason}</span>
       </Row>
     </div>
   );
@@ -196,10 +226,10 @@ function Cand({ c, d, rank, G, I }: { c: CandidateScore; d: DecisionEvent; rank:
       <div className="cand-terms mono">
         {parts.map(({ k, p }) => (
           <span key={k} style={{ color: p !== undefined ? MODALITY_COLOR[k] : undefined }} className={p === undefined ? "absent" : ""}>
-            P<sub>{k[0]}</sub> {fmt(p)}
+            P<sub>{SUB[k]}</sub> {fmt(p)}
           </span>
         ))}
-        <span className="fric">−λF {fmt(fr, 3)}</span>
+        <span className="fric">−λ<sub>c</sub>F {fmt(fr, 3)}</span>
       </div>
       {G * I !== 1 && <div className="tiny">× gates = 0</div>}
       <span className="sr-only">{fmt(sum)}</span>

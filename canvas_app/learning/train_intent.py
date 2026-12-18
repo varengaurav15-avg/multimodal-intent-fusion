@@ -42,7 +42,7 @@ def clip_features(z, run_model, rng: np.random.Generator) -> Dict[str, float]:
     ok = ~np.isnan(lm[:, 0, 0])
     wrist = [p for p in lm[ok, 0, :2]]
     f = motion_features(list(ts[ok]), wrist, hand_scale(lm[ok]) if ok.sum() > 2 else 0.1)
-    x0, y0, x1, y1 = TRACKING.cursor_region
+    x0, y0, x1, y1 = TRACKING.intent_region
     wr = lm[ok, 0, :2]
     in_region = float(np.mean((wr[:, 0] >= x0) & (wr[:, 0] <= x1) & (wr[:, 1] >= y0) & (wr[:, 1] <= y1 + 0.25)) > 0.5)
     f.update({"gesture_conf": float(probs.max()) if probs is not None else 0.0, "in_region": in_region,

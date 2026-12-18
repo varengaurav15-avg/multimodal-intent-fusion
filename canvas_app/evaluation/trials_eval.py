@@ -77,10 +77,13 @@ def _targets(rec: Dict[str, Any]) -> List[Target]:
 
 
 def _evidence(info: Dict[str, Any]) -> Dict[str, ModalityEvidence]:
+    """Logged evidence back into engine inputs. `dt` = input time minus t_ref (logged since the
+    time-weighted equation), so re-deciding with t_ref = 0 reproduces the time factor; older logs
+    have no dt and get no time weighting."""
     out = {}
     for k, e in (info.get("evidence") or {}).items():
         out[k] = ModalityEvidence(k, e.get("cmd"), e.get("tgt"), float(e.get("quality", 0.0)),
-                                  bool(e.get("cmd") or e.get("tgt")))
+                                  bool(e.get("cmd") or e.get("tgt")), t=e.get("dt"))
     return out
 
 
@@ -99,6 +102,7 @@ def _engine(method: str) -> ScoringEngine:
         cfg.conflict_check = False
     if method == "no_friction":
         cfg.lam = 0.0
+        cfg.tiers = {name: {**t, "lam": 0.0} for name, t in cfg.tiers.items()}
     return ScoringEngine(COMMANDS, cfg, weight_fn=fixed_weights if method == "fixed_weights" else None)
 
 
@@ -128,7 +132,8 @@ def redecide(rec: Dict[str, Any], method: str, engines: Dict[str, ScoringEngine]
         kind, cmd, tgt = speech_over_gesture(ev)
         return score_outcome(tr, kind, tgt, cmd)
     gates = logged.get("gates") or {}
-    dec = engines[method].decide(ev, _targets(rec), gates.get("G_toggle", 1.0), gates.get("I_intent", 1.0), True)
+    dec = engines[method].decide(ev, _targets(rec), gates.get("G_toggle", 1.0), gates.get("I_intent", 1.0), True,
+                                 t_ref=0.0)
     best = dec.best.candidate if dec.best else None
     return score_outcome(tr, dec.kind, best.target if best else None, best.command if best else None)
 

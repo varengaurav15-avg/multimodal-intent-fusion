@@ -66,20 +66,25 @@ class UtteranceSegmenter:
     below it between words and every sentence was cut into fragments ("the there", "tighten").
 
     Includes 300 ms pre-roll so the first word is not clipped, 450 ms hang-over so short
-    pauses do not split a command, and a 12 s cap.
+    pauses do not split a command, and a 12 s cap. When ``early_end()`` says the words so far
+    already form a whole command ("inspect blade 7", "yes"; judged on the live partial words),
+    only ``fast_hangover_s`` of silence is waited for: the answer starts ~150 ms sooner, the way
+    phone assistants end a turn on meaning, not only on silence.
     """
 
     def __init__(self, on_utterance: Callable[[Utterance], None], meter: NoiseMeter,
                  margin_db: float = 9.0, min_speech_s: float = 0.25, hangover_s: float = 0.45,
                  preroll_s: float = 0.3, max_s: float = 12.0, keep_db: float = 5.0,
-                 min_level_db: float = -56.0) -> None:
+                 min_level_db: float = -56.0, fast_hangover_s: float = 0.3) -> None:
         self.on_utterance = on_utterance
+        self.early_end: Callable[[], bool] = lambda: False
         self.meter = meter
         self.margin_db = margin_db
         self.keep_db = keep_db
         self.min_level_db = min_level_db
         self.min_blocks = int(min_speech_s * SAMPLE_RATE / BLOCK)
         self.hang_blocks = int(hangover_s * SAMPLE_RATE / BLOCK)
+        self.fast_hang_blocks = min(self.hang_blocks, int(fast_hangover_s * SAMPLE_RATE / BLOCK))
         self.max_blocks = int(max_s * SAMPLE_RATE / BLOCK)
         self.pre: Deque[Tuple[np.ndarray, float]] = collections.deque(maxlen=int(preroll_s * SAMPLE_RATE / BLOCK))
         self.active: List[Tuple[np.ndarray, float]] = []
@@ -111,15 +116,22 @@ class UtteranceSegmenter:
         self.silent = 0 if speech else self.silent + 1
         if speech:
             self.voiced += 1
-        if self.silent >= self.hang_blocks or len(self.active) >= self.max_blocks:
+        if (self.silent >= self.hang_blocks or len(self.active) >= self.max_blocks
+                or (self.silent >= self.fast_hang_blocks and self._early_end())):
             self._finish()
         return self.in_speech
 
+    def _early_end(self) -> bool:
+        try:
+            return bool(self.early_end())
+        except Exception:  # noqa: BLE001 - only an optimisation
+            return False
+
     def _finish(self) -> None:
-        blocks = self.active
+        blocks, trailing = self.active, self.silent
         self.in_speech, self.active, self.voiced, self.silent = False, [], 0, 0
         self.pre.clear()
-        if len(blocks) - self.hang_blocks < self.min_blocks:
+        if len(blocks) - trailing < self.min_blocks:
             return
         audio = np.concatenate([b for b, _ in blocks]).astype(np.float32)
         self.on_utterance(Utterance(audio, blocks[0][1], blocks[-1][1] + BLOCK / SAMPLE_RATE, self.peak))

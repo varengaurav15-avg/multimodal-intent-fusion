@@ -193,6 +193,9 @@ class TrialRunner:
 
     def start(self) -> None:
         self.rt.mode = "test"
+        if not self.rt.toggle.on:                # paused before the session: every trial would be "missed"
+            self.rt.toggle.set(True, source="trials")
+            self.rt.emit("toggle", on=True, source="trials")
         self.rt.decision_hooks.append(self._on_decision)
         self.out_dir.mkdir(parents=True, exist_ok=True)
         (self.out_dir / "config.json").write_text(json.dumps(asdict(self.cfg), indent=2), encoding="utf-8")

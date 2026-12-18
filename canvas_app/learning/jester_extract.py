@@ -56,6 +56,11 @@ NEGATIVE = ["Doing other things", "No gesture", "Swiping Up", "Swiping Right", "
 NEG_CAP = {"Doing other things": 2500, "No gesture": 2500}
 NEG_CAP_DEFAULT = 900
 MIRROR_PROBE = ("Swiping Left", "Swiping Right")
+# Second pass (--set more, 16 Dec): the rest of Jester that matches our gestures, uncapped, into its
+# own folder so training can test each mapping on held-out people before trusting it.
+MORE = {"Shaking Hand": "wave", "Turning Hand Clockwise": "loop", "Turning Hand Counterclockwise": "loop"}
+MORE_OUT_DIR = PROJECT_ROOT / "data" / "clips_jester_more"
+LABEL_WINDOW = {"wave": 22, "loop": 22}      # ~1.8 s, like our wave / loop recordings (swipes 1.25 s)
 
 
 # ------------------------------------------------------------------ labels / selection
@@ -74,14 +79,21 @@ def read_labels(path: Path) -> Dict[str, Tuple[str, str]]:
     return out
 
 
-def select(labels: Dict[str, Tuple[str, str]], seed: int = 0, pos_cap: Optional[int] = None
-           ) -> Dict[str, Tuple[str, str, str]]:
+def select(labels: Dict[str, Tuple[str, str]], seed: int = 0, pos_cap: Optional[int] = None,
+           which: str = "base") -> Dict[str, Tuple[str, str, str]]:
     """video id -> (split, jester class, our label)."""
     rng = random.Random(seed)
     by_cls: Dict[str, List[str]] = defaultdict(list)
     for vid, (_, cls) in labels.items():
         by_cls[cls].append(vid)
     chosen: Dict[str, Tuple[str, str, str]] = {}
+    if which == "more":
+        for cls, ours in MORE.items():
+            vids = sorted(by_cls.get(cls, []))
+            rng.shuffle(vids)
+            for v in vids[:pos_cap] if pos_cap else vids:
+                chosen[v] = (labels[v][0], cls, ours)
+        return chosen
     for cls, ours in POSITIVE.items():
         vids = sorted(by_cls.get(cls, []))
         rng.shuffle(vids)
@@ -235,14 +247,18 @@ def main() -> None:
     ap.add_argument("--workers", type=int, default=max(2, (os.cpu_count() or 4) - 4))
     ap.add_argument("--limit", type=int, default=0, help="stop after N wanted videos (quick test)")
     ap.add_argument("--pos-cap", type=int, default=0)
-    ap.add_argument("--out", default=str(OUT_DIR))
+    ap.add_argument("--out", default=None, help="default data/clips_jester (base) or data/clips_jester_more")
+    ap.add_argument("--set", dest="which", choices=["base", "more"], default="base",
+                    help="base: swipes + negatives; more: Shaking Hand -> wave, Turning Hand -> loop")
     args = ap.parse_args()
+    if args.out is None:
+        args.out = str(MORE_OUT_DIR if args.which == "more" else OUT_DIR)
 
     parts = sorted(JESTER_DIR.glob("20bnjester-v1-0[0-9]"))
     if len(parts) < 3:
         raise SystemExit(f"Expected 3 Jester parts in {JESTER_DIR}, found {len(parts)}")
     labels = read_labels(JESTER_DIR / "jester-labels")
-    wanted = select(labels, pos_cap=args.pos_cap or None)
+    wanted = select(labels, pos_cap=args.pos_cap or None, which=args.which)
     out = Path(args.out)
     raw_dir = out / "_raw"                       # landmarks before the mirroring decision
     done = {p.stem for p in raw_dir.rglob("*.npz")} if raw_dir.is_dir() else set()
@@ -302,6 +318,10 @@ def finalize(raw_dir: Path, out: Path, seconds: float = 0.0) -> Dict[str, object
     # Ours: swiping to the user's left moves the hand toward image-left (dx < 0).
     flip = med_l > 0 and med_r < 0
     unclear = not ((med_l > 0 > med_r) or (med_l < 0 < med_r))
+    if not left_dx and not right_dx and (OUT_DIR / "meta.json").is_file():
+        # no swipes in this pass (--set more): same archive, so the same decision as the base pass
+        flip = bool(json.loads((OUT_DIR / "meta.json").read_text(encoding="utf-8")).get("flip_x", False))
+        unclear = False
     print(f"Mirroring check: median wrist dx  Swiping Left {med_l:+.3f} (n={len(left_dx)}), "
           f"Swiping Right {med_r:+.3f} (n={len(right_dx)})  ->  {'FLIP' if flip else 'keep'}"
           + ("  (UNCLEAR: check by eye!)" if unclear else ""))
@@ -312,7 +332,7 @@ def finalize(raw_dir: Path, out: Path, seconds: float = 0.0) -> Dict[str, object
         z = np.load(f, allow_pickle=False)
         lm = z["landmarks"].copy()
         split, ours = f.parent.parent.name, f.parent.name
-        win = active_window(lm, rng=rng, random_pick=(ours == "none"))
+        win = active_window(lm, n=LABEL_WINDOW.get(ours, WINDOW_FRAMES), rng=rng, random_pick=(ours == "none"))
         if win is None:
             low_detect += 1                        # hand never visible long enough
             continue
@@ -328,7 +348,7 @@ def finalize(raw_dir: Path, out: Path, seconds: float = 0.0) -> Dict[str, object
             "median_dx_swiping_right": med_r, "n_probe": [len(left_dx), len(right_dx)],
             "counts": dict(counts), "dropped_low_detection": low_detect, "window_frames": WINDOW_FRAMES,
             "fps": FPS, "upscale": UPSCALE, "minutes": round(seconds / 60, 1),
-            "positive": POSITIVE, "negative": NEGATIVE}
+            "positive": POSITIVE, "negative": NEGATIVE, "more": MORE, "label_window": LABEL_WINDOW}
     (out / "meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
     print("Saved:", dict(counts), f"(dropped {low_detect}: hand visible in <60% of every 1.25 s window)")
     return meta

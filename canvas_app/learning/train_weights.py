@@ -34,13 +34,37 @@ def load_rows(root: Path) -> List[Dict]:
     return rows
 
 
+def load_live(path: Path) -> List[Dict]:
+    rows = []
+    try:
+        for line in path.read_text(encoding="utf-8").splitlines():
+            try:
+                r = json.loads(line)
+            except ValueError:
+                continue                      # a line cut off by a crash: skip it
+            if r.get("gt_key") and r.get("result"):
+                r["_participant"] = r.get("participant", "live")
+                rows.append(r)
+    except OSError:
+        pass
+    return rows
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--trials", default=str(PROJECT_ROOT / "data" / "trials"))
     ap.add_argument("--force", action="store_true", help="save even if not better on held-out people")
+    ap.add_argument("--live", nargs="?", const=str(PROJECT_ROOT / "data" / "learned" / "outcomes.jsonl"),
+                    default=None, help="also learn from decisions in use with a known right answer "
+                                       "(selflearn/tracker.py; default file data/learned/outcomes.jsonl)")
     args = ap.parse_args()
     cfg = EngineConfig()
-    samples = samples_from_trials(load_rows(Path(args.trials)))
+    rows = load_rows(Path(args.trials))
+    if args.live:
+        live = load_live(Path(args.live))
+        print(f"{len(live)} decisions from use with a known right answer")
+        rows += live
+    samples = samples_from_trials(rows)
     people = sorted({s["participant"] for s in samples})
     print(f"{len(samples)} usable trials from {len(people)} participants: {people}")
     if len(samples) < 20:

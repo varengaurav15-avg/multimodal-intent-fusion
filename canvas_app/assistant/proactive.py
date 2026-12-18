@@ -12,16 +12,36 @@ What triggers a nudge (highest priority first):
   progress a fault is finished: what's next, offered as an action; all faults done: report
   focus    the user dwells on a faulty part (gaze or pointer) for 2.5 s without acting: offer to inspect
   idle     nothing has happened for 75 s while a step is open: say the next step, once per step
+  coach    the user is struggling (the same problem twice within a minute: talking without "Hey
+           Nova", asked "which part?", parts too close to tell apart, not heard): one short tip on
+           how to do it, at most every 3 minutes per problem and 3 times per session (13 Dec)
 Never while the system is busy (enrolment, calibration, recording, liveness, an open question,
 the user talking, an answer being spoken). Non-safety nudges need 25 s since the last one and
 4 s since the user's last action. "Be quiet" mutes everything except safety.
 """
 from __future__ import annotations
 
+import time
 from dataclasses import dataclass, field
-from typing import Any, Dict, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
-SAFETY, WELCOME, PROGRESS, FOCUS, IDLE = "safety", "welcome", "progress", "focus", "idle"
+SAFETY, WELCOME, PROGRESS, FOCUS, IDLE, COACH = "safety", "welcome", "progress", "focus", "idle", "coach"
+
+# struggle kind -> (times within the window that count as struggling, window s, tip). {name} = assistant.
+COACH_TIPS: Dict[str, Tuple[int, float, str]] = {
+    "not_called": (2, 40.0, "I only listen when you look at the screen or call me. Face the screen "
+                            "and say it, or start with Hey {name}, like: Hey {name}, inspect fan blade 7."),
+    "which_part": (2, 60.0, "Tip: point at a part and hold still until the ring fills. It stays selected, "
+                            "then say Hey {name} and the action, or make the gesture."),
+    "close_parts": (2, 60.0, "Those parts sit close together. Hold your point until the ring fills, "
+                             "or say the part's name, like fan case bolt 4."),
+    "not_heard": (2, 60.0, "I'm having trouble hearing you. Try a little closer to the laptop, "
+                           "and say it in a few words, like: Hey {name}, mark this."),
+    "gesture_unsure": (2, 60.0, "I couldn't read that gesture. Make it a bit bigger and slower, "
+                                "or say it instead, starting with Hey {name}."),
+}
+COACH_EVERY_S = 180.0
+COACH_MAX = 3
 
 
 @dataclass
@@ -61,12 +81,21 @@ class ProactiveMonitor:
     _alerted: Dict[str, float] = field(default_factory=dict)     # sensor -> when we last warned
     _said: Set[str] = field(default_factory=set)
     _focus_said: Dict[str, float] = field(default_factory=dict)
+    _struggles: Dict[str, List[float]] = field(default_factory=dict)
+    _tipped: Dict[str, List[float]] = field(default_factory=dict)
+    name: str = "Nova"
+    wake_word: bool = False                       # speech needs "Hey <name>" first: say so when greeting
     _done: Optional[Set[str]] = None
     _step_key: Optional[str] = None
     _user: Optional[str] = None
 
     def note_activity(self, t: float) -> None:
         self.last_activity = t
+
+    def note_struggle(self, kind: str, t: float) -> None:
+        """Something went wrong for the user (see COACH_TIPS); the coach rule decides when to help."""
+        if kind in COACH_TIPS:
+            self._struggles.setdefault(kind, []).append(t)
 
     def reset(self) -> None:
         """Work order reset: forget what was said about the job (sensor alerts too)."""
@@ -87,6 +116,10 @@ class ProactiveMonitor:
         if found is not None:
             return self._say(now, found)
         self._track_progress_state(ctx)               # keep bookkeeping current even when quiet
+        if not self.muted:
+            tip = self._coach(now)                     # a struggling user needs help now, not in 25 s
+            if tip is not None:
+                return self._say(now, tip)
         if self.muted or not ctx.engaged:
             return None
         if now - self.last_said < self.min_gap_s or now - self.last_activity < self.quiet_after_activity_s:
@@ -142,13 +175,16 @@ class ProactiveMonitor:
         left = [f for f in faults if not f.get("done")]
         step = ctx.work.get("current_step")
         nxt = f" Next step: {step['text']}." if step else ""
-        if ctx.user_id == "guest":
+        if ctx.user_id == "guest" and self.wake_word:
+            text = (f"Hi, I'm {self.name}, your maintenance assistant. Say \"Hey {self.name}\" and tell me "
+                    "what to do, or point at a part and hold still to select it.")
+        elif ctx.user_id == "guest":
             text = ("Hi, I'm your maintenance assistant. Point at a part and tell me what to do, "
                     "or just ask me anything about the job.")
         elif left:
-            text = f"Welcome back, {ctx.user_name}. {_count(len(left), 'fault')} still open.{nxt}"
+            text = f"{greeting()}, {ctx.user_name}. {_count(len(left), 'fault')} still open.{nxt}"
         else:
-            text = f"Welcome back, {ctx.user_name}. Every fault on this work order is signed off."
+            text = f"{greeting()}, {ctx.user_name}. Every fault on this work order is signed off."
         return Nudge(WELCOME, text, 0, None, key)
 
     def _track_progress_state(self, ctx: ProactiveContext) -> None:
@@ -185,6 +221,18 @@ class ProactiveMonitor:
         return Nudge(FOCUS, f"That's {fault['name']}: {fault['title'].lower()}. Want me to inspect it?", 1,
                      ("inspect", pid), f"focus:{pid}:{int(now)}")
 
+    def _coach(self, now: float) -> Optional[Nudge]:
+        for kind, (need, window, text) in COACH_TIPS.items():
+            seen = [t for t in self._struggles.get(kind, []) if now - t <= window]
+            self._struggles[kind] = seen
+            tipped = self._tipped.setdefault(kind, [])
+            if len(seen) < need or len(tipped) >= COACH_MAX or (tipped and now - tipped[-1] < COACH_EVERY_S):
+                continue
+            tipped.append(now)
+            self._struggles[kind] = []
+            return Nudge(COACH, text.format(name=self.name), 0, None, f"coach:{kind}:{int(now)}")
+        return None
+
     def _idle(self, now: float, ctx: ProactiveContext) -> Optional[Nudge]:
         step = ctx.work.get("current_step")
         key = self._current_step_key(ctx)
@@ -199,6 +247,12 @@ class ProactiveMonitor:
         active = ctx.work.get("active")
         f = next((f for f in ctx.work.get("faults", []) if f["part"] == active), None)
         return f"{active}:{f['step']}" if f is not None and not f.get("done") else None
+
+
+def greeting(hour: Optional[int] = None) -> str:
+    h = time.localtime().tm_hour if hour is None else hour
+    return "Good morning" if 5 <= h < 12 else ("Good afternoon" if 12 <= h < 17 else
+                                               ("Good evening" if 17 <= h < 23 else "Welcome back"))
 
 
 def _count(n: int, word: str) -> str:

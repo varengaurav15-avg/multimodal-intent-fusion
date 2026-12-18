@@ -97,7 +97,7 @@ def test_keyword_fast_path_skips_llm_only_for_plain_commands():
         before = llm.calls
         su.interpret(tr(text), TGTS)
         assert llm.calls == before + 1, text
-    quiet = Transcript("remove fan blade 7", tr("remove fan blade 7").words, 0.4)   # poorly heard
+    quiet = Transcript("remove fan blade 7", tr("remove fan blade 7").words, 0.35)  # poorly heard (pure commands: < 0.4)
     su.interpret(quiet, TGTS)
     assert llm.calls == 9
 

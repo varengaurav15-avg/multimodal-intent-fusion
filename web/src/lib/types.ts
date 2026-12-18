@@ -125,10 +125,15 @@ export interface LiveState {
             /** an utterance has ended and is being transcribed / understood */
             processing?: boolean;
             /** "Hey Nova" (or a tap on the orb) heard: listening for the request */
-            awake?: boolean };
+            awake?: boolean; wake_word?: boolean };
   episode: { speech: string | null; gesture: string | null } | null;
   pending: PendingView | null;
+  /** point-to-lock: the part held by pointing (gestures and "this" act on it), and the part
+   *  currently being dwelled on with its progress 0..1 */
+  lock?: { part: string | null; dwell: string | null; progress: number; hover?: string | null };
   assistant?: { name: string; answering: boolean; proactive: boolean };
+  /** two open hands hold the 3-D view; arming 0..1 = holding still before it grabs */
+  grab?: { active: boolean; arming: number };
 }
 
 export interface PreflightItem {
@@ -163,9 +168,26 @@ export interface DecisionEvent {
     speech?: string | null;
     gesture?: { label: string; conf: number; source: string } | null;
     intent?: { value: number; prob: number; reason: string };
-    evidence?: Record<string, { quality: number; cmd: Record<string, number> | null; tgt: Record<string, number> | null }>;
+    evidence?: Record<string, { quality: number; cmd: Record<string, number> | null; tgt: Record<string, number> | null;
+                                /** input time minus the reference moment, s */ dt?: number | null }>;
     [k: string]: unknown;
   };
+  extra?: DecisionExtra;
+  [k: string]: unknown;
+}
+
+export interface DecisionExtra {
+  /** u_k = w_k · r_k · time factor (before normalising) */
+  u?: Record<string, number>;
+  /** Σ u_k and the signal gate threshold τ_signal */
+  signal?: number;
+  signal_min?: number;
+  time_factor?: Record<string, number>;
+  sigma_t?: number;
+  /** risk tier of the best candidate's command */
+  tier?: "safe" | "high" | "default";
+  min_score?: number;
+  required_margin?: number;
   [k: string]: unknown;
 }
 
@@ -173,9 +195,12 @@ export interface AssistantEvent {
   type: "assistant";
   id: number | string;
   kind: "answer" | "proactive";
-  state: "thinking" | "partial" | "done";
+  state: "thinking" | "partial" | "done" | "acting";
   text: string;
   sentence: string;
+  tool?: string;                 // state "acting": the tool the agent is running
+  args?: Record<string, unknown>;
+  actions?: string[];            // state "done": what the agent did
   question?: string;
   source?: string;
   topic?: string;

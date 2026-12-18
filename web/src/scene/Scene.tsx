@@ -118,6 +118,9 @@ function CameraRig() {
     if (!c) return;
     c.setLookAt(HOME.pos.x, HOME.pos.y, HOME.pos.z, HOME.target.x, HOME.target.y, HOME.target.z, false);
     viewState.home = () => c.setLookAt(HOME.pos.x, HOME.pos.y, HOME.pos.z, HOME.target.x, HOME.target.y, HOME.target.z, true);
+    viewState.zoom = (steps) => { void c.dolly(steps * 0.9, true); };            // limited by min/maxDistance
+    viewState.rotate = (deg) => { void c.rotate((deg * Math.PI) / 180, 0, true); };
+    viewState.tilt = (deg) => { void c.rotate(0, (deg * Math.PI) / 180, true); };   // limited by min/maxPolarAngle
   }, []);
 
   useEffect(() => {
@@ -224,12 +227,19 @@ function Projector() {
     const hand = live?.hands?.find((h) => h.pointing) ?? null;
     const pt = hand?.cursor ?? live?.gaze ?? null;
     let best: string | null = null;
-    if (pt) {
-      let bd = Infinity;
+    if (hand && live?.lock?.hover !== undefined) {
+      // pointing: the backend's sticky hover (perception/lock.py StickyHover) so the highlight is the
+      // part the lock and the gestures will use, and does not flicker between neighbouring blades
+      best = live.lock.hover ?? null;
+    } else if (pt) {
+      // = perception/lock.py part_under: within the hover radius, the smallest part wins, then the nearest
+      let br = Infinity, bd = Infinity;
       for (const it of items) {
         if (!it.visible) continue;
         const d = Math.hypot(it.x - pt[0], it.y - pt[1]);
-        if (d < Math.max(it.r * 1.6, 0.035) && d < bd) { bd = d; best = it.id; }
+        const hr = Math.max(Math.min(it.r * 1.8, it.r + 0.03), 0.04);
+        const r = Math.round(it.r * 1000) / 1000;
+        if (d <= hr && (r < br || (r === br && d < bd))) { br = r; bd = d; best = it.id; }
       }
     }
     if (best !== hoverFromHand.current) {

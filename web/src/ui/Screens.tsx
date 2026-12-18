@@ -39,11 +39,11 @@ export function StartScreen() {
       <div className="start-grid">
         <div className="glass start-card how">
           <div className="eyebrow">How it works</div>
-          <div className="how-row"><span className="how-icon"><Waves size={16} /></span><div><b>Wave</b> to switch it on or off</div></div>
-          <div className="how-row"><span className="how-icon"><Mic size={16} /></span><div><b>Say</b> “inspect fan blade seven”</div></div>
-          <div className="how-row"><span className="how-icon"><Hand size={16} /></span><div><b>Point</b> at a part and say “mark this”</div></div>
+          <div className="how-row"><span className="how-icon how-nova"><ScanFace size={16} /></span><div><b>Look at the screen and say it</b>. Looking away? Start with “Hey Nova” or tap the orb</div></div>
+          <div className="how-row"><span className="how-icon"><Mic size={16} /></span><div><b>“Inspect fan blade seven”</b>, or ask “Hey Nova, what’s wrong?”</div></div>
+          <div className="how-row"><span className="how-icon"><Hand size={16} /></span><div><b>Point</b> at a part and hold still to lock it, then say “mark this”</div></div>
           <div className="how-row"><span className="how-icon"><Eye size={16} /></span><div><b>Look</b> at a part: gaze adds evidence</div></div>
-          <div className="how-row"><span className="how-icon how-nova"><ScanFace size={16} /></span><div><b>Say “Hey Nova”</b> (or tap the orb), then ask anything</div></div>
+          <div className="how-row"><span className="how-icon"><Waves size={16} /></span><div><b>Wave</b> to switch it on when paused</div></div>
         </div>
 
         <div className="glass start-card status">
@@ -73,6 +73,9 @@ export function StartScreen() {
           <ScanFace size={17} /> Set up Face ID
         </button>
       </div>
+      {pre.learning?.status === "ok" && (
+        <p className="start-note">This system learns from use to get better: hand movements (as points, never video) and spoken commands are kept on this laptop, never sent anywhere.</p>
+      )}
       <div className="start-more">
         <button className="btn ghost" onClick={() => setUi({ screen: "calibrate" })}><Crosshair size={15} /> Calibrate gaze</button>
         <button className="btn ghost" onClick={() => setUi({ screen: "test" })}><FlaskConical size={15} /> Test mode</button>

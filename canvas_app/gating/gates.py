@@ -19,7 +19,9 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
 
 class EngagementToggle:
-    """G_toggle. A wave near the face flips it; a 1.5 s cooldown stops one wave flipping it twice."""
+    """G_toggle. A wave near the face switches it ON (never off: live, normal hand movement read as a
+    wave 40+ times in 5 minutes and kept switching the system off, after which every gesture was
+    silently ignored). Off is the switch in the UI. A 1.5 s cooldown after any change."""
 
     def __init__(self, start_on: bool = False, cooldown_s: float = 1.5) -> None:
         self.on = start_on
@@ -29,11 +31,11 @@ class EngagementToggle:
 
     def on_wave(self, t: float, hand_y: float, face_present: bool, confidence: float,
                 min_conf: float = 0.8) -> bool:
-        """Returns True if this wave flipped the state."""
+        """Returns True if this wave switched the system on."""
         near_face = hand_y < 0.55          # upper part of the frame, where the face is
-        if confidence < min_conf or not near_face or t - self._last_flip < self.cooldown_s:
+        if self.on or confidence < min_conf or not near_face or t - self._last_flip < self.cooldown_s:
             return False
-        self.on = not self.on
+        self.on = True
         self._last_flip = t
         self.history.append({"t": t, "on": self.on, "source": "wave"})
         return True
@@ -107,7 +109,9 @@ class IntentGate:
                                 "spoken while facing screen" if ok else "spoken while looking away", f)
         if not f.get("in_region", 1):
             return IntentResult(0.0, 0.1, "hand outside the active area", f)
-        if f.get("speed_max", 0) > 12.0:
+        # a swipe is a fast movement: a very sure recogniser (>= 0.95) may go up to 30 hand sizes/s
+        # (12 Dec: a deliberate swipe down at 0.98 peaked at 15 and was rejected as "reaching")
+        if f.get("speed_max", 0) > (30.0 if f.get("gesture_conf", 0) >= 0.95 else 12.0):
             return IntentResult(0.0, 0.2, "movement too fast (likely reaching)", f)
         if not facing and f.get("gesture_conf", 0) < 0.95 and not speech_cmd:
             return IntentResult(0.0, 0.3, "not facing the screen", f)

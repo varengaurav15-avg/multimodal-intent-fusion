@@ -13,6 +13,10 @@ def make_rt(tmp_path, monkeypatch):
     import canvas_app.core.profiles as profiles
     monkeypatch.setattr(profiles, "PROFILE_DIR", tmp_path / "profiles")
     rt = Runtime(RuntimeOptions(camera=False, speech=False, log=False))
+    # the rule gate, not whatever intent model is trained on this laptop (13 Dec: a newly trained
+    # gate made 5 tests depend on the model file); the learned gate has its own tests
+    from canvas_app.gating.gates import IntentGate
+    rt.intent = IntentGate(model_path=tmp_path / "no_intent_model.onnx")
     return rt
 
 
@@ -31,10 +35,12 @@ def run(rt, seconds=1.5):
     return drain(rt)
 
 
-def speech(text, cmd=None, tgt=None, mode="named", intent="command", choice=None, deictic=None):
+def speech(text, cmd=None, tgt=None, mode="named", intent="command", choice=None, deictic=None,
+           asr_conf=0.95, understanding_conf=0.95, keyword_backed=True, source="test"):
     return SpeechInterpretation(text=text, intent=intent, command_probs=cmd, target_probs=tgt,
                                 target_mode=mode, choice=choice, deictic_time=deictic,
-                                asr_conf=0.95, understanding_conf=0.95, source="test")
+                                asr_conf=asr_conf, understanding_conf=understanding_conf, source=source,
+                                keyword_backed=keyword_backed)
 
 
 def point_at(rt, target_id, jitter=(0.0, 0.0)):
@@ -82,6 +88,17 @@ def test_guest_cannot_sign_off(tmp_path, monkeypatch):
     assert kinds(ev, "decision")[-1]["reason"] == "operator verification required"
     assert any("verified technician" in t["text"] for t in kinds(ev, "toast"))
     assert not rt.work.signoffs
+
+
+def test_guest_fist_is_refused_silently(tmp_path, monkeypatch):
+    # a stranger's relaxed hand often reads as a fist (= reset): no warning, no face check, nothing reset
+    rt = make_rt(tmp_path, monkeypatch)
+    rt.user = Profile("varun", "Varun", "technician")      # enrolled but not verified this session
+    rt.inject_gesture(GestureInput("fist", 0.99, "right", time.perf_counter(), "model"))
+    ev = run(rt)
+    assert kinds(ev, "decision")[-1]["reason"] == "operator verification required"
+    assert not kinds(ev, "toast")
+    assert rt.liveness is None
 
 
 def test_verified_technician_sign_off_after_steps(tmp_path, monkeypatch):
@@ -209,3 +226,37 @@ def test_messages_to_the_browser_are_strict_json():
     from canvas_app.server.app import dumps
     out = json.loads(dumps({"intent": {"speed_mean": float("nan"), "ok": 1.5}, "v": [float("inf"), np.float32(2)]}))
     assert out == {"intent": {"speed_mean": None, "ok": 1.5}, "v": [None, 2.0]}
+
+
+def test_wake_word_mode_small_talk_needs_the_name_even_facing_the_screen(tmp_path, monkeypatch):
+    """17 Dec: "I should still have it somewhere here", said facing the screen while Nova's offer was open,
+    reached the agent and it opened a part."""
+    rt = make_rt(tmp_path, monkeypatch)
+    rt.mode = "demo"
+    asked = []
+    rt.assistant.ask = lambda text, user, **kw: asked.append(text)
+    rt._addressed = lambda text, now: True                      # facing the screen, system on
+    rt._on_speech(speech("I should still have it somewhere here", intent="other", source="llm"), 100.0)
+    assert asked == []
+    rt._on_speech(speech("Hey Nova how is your day", intent="other", source="llm"), 101.0)
+    assert asked == ["Hey Nova how is your day"]
+
+
+def test_weather_here_never_holds_the_answer_and_follows_up_when_allowed(tmp_path, monkeypatch):
+    import canvas_app.assistant.free_cloud as fc
+    monkeypatch.setattr(fc, "user_env", lambda name: "")
+    rt = make_rt(tmp_path, monkeypatch)
+    rt.LOCATION_WAIT_S = 0.05
+    asked = []
+    rt.assistant.ask = lambda text, user, **kw: asked.append(text)
+
+    class Web:
+        def weather_at(self, lat, lon, label="your location"):
+            return f"weather at {lat},{lon}"
+
+    out = rt._weather_here(Web())
+    assert out.startswith("Done: asked for the location") and "tell you their city" in out
+    rt.set_location(12.97, 77.59)                               # the user clicked Allow afterwards
+    assert asked == ["What's the weather here right now?"]
+    assert rt._weather_here(Web()) == "weather at 12.97,77.59"
+

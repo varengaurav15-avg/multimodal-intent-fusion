@@ -78,8 +78,9 @@ class LearnedWeights:
 
 
 # ------------------------------------------------------------------ training (numpy)
-def score(w: np.ndarray, P: np.ndarray, F: np.ndarray, lam: float) -> np.ndarray:
-    """P: (n_cands, 3) per-modality probabilities; F: (n_cands,) friction."""
+def score(w: np.ndarray, P: np.ndarray, F: np.ndarray, lam) -> np.ndarray:
+    """P: (n_cands, 3) per-modality probabilities; F: (n_cands,) friction;
+    lam: one number, or (n_cands,) lambda_c of each candidate's command tier."""
     return P @ w - lam * F
 
 
@@ -96,7 +97,7 @@ def fit(samples: Sequence[Dict], base: Dict[str, float], lam: float = 0.1, temp:
             f, P, F, gt = s["f"], s["P"], s["F"], s["gt"]
             mask = f[0::3] > 0
             w = softmax_masked(model.b + model.W @ f, mask)
-            sc = score(w, P, F, lam) / temp
+            sc = score(w, P, F, s.get("lam", lam)) / temp
             q = np.exp(sc - sc.max())
             q /= q.sum()
             d_sc = q.copy()
@@ -121,12 +122,14 @@ def accuracy(model: LearnedWeights, samples: Sequence[Dict], lam: float = 0.1) -
     ok = 0
     for s in samples:
         w = model.weights(s["f"])
-        ok += int(np.argmax(score(w, s["P"], s["F"], lam)) == s["gt"])
+        ok += int(np.argmax(score(w, s["P"], s["F"], s.get("lam", lam))) == s["gt"])
     return ok / len(samples)
 
 
 def samples_from_trials(rows: List[Dict]) -> List[Dict]:
     """Turn trials.jsonl rows into training samples (conflict trials have no single right answer)."""
+    from canvas_app.fusion.engine import EngineConfig
+    cfg = EngineConfig()
     out = []
     for r in rows:
         if r.get("expected", "").startswith("clarify") or not r.get("result"):
@@ -134,7 +137,7 @@ def samples_from_trials(rows: List[Dict]) -> List[Dict]:
         dec = r["result"]["decision"]
         ranked = dec.get("ranked") or []
         keys = [c["key"] for c in ranked]
-        gt_key = f"mark:{r['goal']}"
+        gt_key = r.get("gt_key") or f"mark:{r.get('goal')}"     # live outcomes carry the right answer's key
         if gt_key not in keys or len(ranked) < 2:
             continue
         ev = r["result"]["info"].get("evidence", {})
@@ -143,7 +146,9 @@ def samples_from_trials(rows: List[Dict]) -> List[Dict]:
         conf = {k: max((v.get("tgt") or {0: 0.0}).values()) for k, v in ev.items()}
         P = np.array([[c["p"].get(k, 0.0) for k in MODS] for c in ranked])
         F = np.array([c.get("friction", 0.0) for c in ranked])
-        out.append({"f": features_from(present, quality, conf), "P": P, "F": F, "gt": keys.index(gt_key),
+        lam = np.array([cfg.tier(c.get("command"))[1] for c in ranked])     # lambda_c per candidate
+        out.append({"f": features_from(present, quality, conf), "P": P, "F": F, "lam": lam,
+                    "gt": keys.index(gt_key),
                     "participant": r.get("participant") or r.get("_participant", "?"),
                     "noise": r.get("noise"), "spacing": r.get("spacing")})
     return out

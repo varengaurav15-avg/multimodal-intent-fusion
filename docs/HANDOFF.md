@@ -15,16 +15,26 @@ decide (Stage 1) *whether* they meant a command at all, and (Stage 2) *which* co
 object, even when inputs are noisy or contradict each other.
 
 ```
-Score(i) = G_toggle · I_intent · [ Σ_k w_k · P_k(i)  −  λ · F(i) ]      k ∈ {voice, gesture, gaze}
-P_k(i)   = P_k(command) × P_k(part | command)          i = (command, part) candidate
+Score(c,p) = G_toggle · I_intent · [ Σ_k w̃_k(t) · P_k(c,p)  −  λ_c · F(p) ]    k ∈ {voice, gesture, gaze}
+P_k(c,p)   = P_k(c) × P_k(p | c)                         (c, p) = (command, part) candidate
+u_k        = w_k · r_k · exp(−(t_ref − t_k)² / 2σ_t²),  σ_t = 0.8 s,  input dropped if r_k < 0.05
+w̃_k        = u_k / Σ_m u_m;   signal gate: Σ_k u_k ≥ 0.25, else ignore ("say that again")
 ```
-- **G_toggle** ∈ {0,1}: engagement switch, toggled by a wave (open palm side to side near the face);
+(New equation from Varun, 10 Dec evening: per-command risk tiers + time-weighted inputs + signal gate.)
+- **G_toggle** ∈ {0,1}: engagement switch, switched ON by a wave (open palm side to side near the face; a wave
+  never switches it off since 11 Dec, off = the UI switch);
   calling the assistant ("Hey Nova") or tapping its orb also switches it on.
 - **I_intent** ∈ {0,1}: intent gate: deliberate vs incidental movement (rules now; learned model optional).
-- **w_k**: per-input trust = base weight (voice .5, gesture .3, gaze .2) × current quality, renormalised.
-  Optional learned weight network replaces it only if it wins on held-out people.
-- **F(i)** = 1 − exp(−Σ_j exp(−d²/2s²)), s = 2.5·max(r): crowding friction; λ = 0.10.
-- Margin check: best must lead runner-up by 0.10, else clarify.
+- **w̃_k(t)**: per-input trust = base weight (voice .5, gesture .3, gaze .2) × reliability r_k × time
+  factor, renormalised. t_ref = the deictic word's time, else the gesture's, else speech start; t_k = the
+  point of input k's evidence span (utterance words / gesture frames) closest to t_ref (pointer and gaze
+  are read at t_ref). Typed input has no word times: no time weighting. Optional learned weight network
+  replaces w̃ only if it wins on held-out people; the signal gate stays.
+- **F(p)** = 1 − exp(−Σ_j exp(−d²/2s²)), s = 2.5·max(r): crowding friction.
+- **Risk tiers** (`fusion/engine.py: EngineConfig.tiers`): SAFE {inspect, mark, explode, assemble,
+  next_step, previous_step, undo}: λ_c 0.06, Min_c 0.18, Margin_c 0.08. HIGH {remove, replace, tighten,
+  complete, reset}: λ_c 0.12, Min_c 0.32, Margin_c 0.15. Min/Margin use the best candidate's tier.
+  Commands without a tier (generic test sets) keep λ 0.10, Min 0.20, Margin 0.10.
 
 **Demo scene:** a hands-free industrial AR maintenance assistant on a FICTIONAL "TF-1 demo
 turbofan" (no real manufacturer names/branding anywhere). Work order with 3 faults (cracked fan
@@ -108,8 +118,10 @@ Mirroring measured: "Swiping Left" wrist moves image-right (median +0.248, n=2,7
 - **Two gesture→command maps exist.** `common/vocabulary.py: GESTURE_TO_COMMAND` belongs to Pavan's old
   2-D canvas demo (`run_demo.bat`, `canvas_app/canvas/`, `demo_cursor.py`, `perception/speech.py`), which is kept but not used by the server.
   **The AR system uses `maintenance/scenario.py: GESTURE_TO_COMMAND`:**
-  swipe_down→remove, peace→mark, loop→inspect, swipe_left→undo, fist→reset, pinch_drag→explode.
-  point = target only; wave = toggle; thumbs up/down (MediaPipe canned) = yes/no.
+  swipe_down→remove, peace→mark, loop→inspect, swipe_left→undo, fist→reset. pinch_drag = TAP (11 Dec, was
+  explode): selects the part under the cursor where the pinch started (or the locked part), or presses the
+  action chip / Yes-No button under the cursor. point = target only (hold 0.6 s = lock); wave = switch on;
+  thumbs up/down (MediaPipe canned) = yes/no.
 - **Commands** (scenario.py): inspect, remove (confirm if gesture-only), replace, tighten, mark, explode*,
   assemble*, next_step*, previous_step*, complete* (destructive, operator-only), undo*, reset* (destructive,
   operator-only). * = no part needed. Each has synonyms used by the keyword parser and the LLM prompt.
@@ -147,7 +159,7 @@ of the others (not uniform), so "mark *this*" + pointing isn't penalised.
 parts don't dilute the margin.
 
 **Speech** (speech/service.py): energy VAD (noise floor + 9 dB, 300 ms pre-roll, 450 ms hangover, 12 s max)
-→ Whisper large-v3-turbo (cuda float16, beam 1, word timestamps, hotwords = scene vocabulary; falls back to
+→ Whisper large-v3-turbo (cuda float16, beam 1, word timestamps, initial prompt = a few sentences using the scene's words (`scenario.ASR_PROMPT`), max 128 new tokens; falls back to
 cpu int8) and Vosk in parallel → Whisper unless empty/no_speech > 0.8 → rules for yes/no/choice → keyword parser
 → LLM (Ollama structured output, JSON schema with enums of valid commands/part ids, think=False, temp 0,
 timeout 4 s, keep_alive 2h). Merge: agreement → conf ≥ 0.9; disagreement → split; pointed → no target;
@@ -208,7 +220,7 @@ ablation tags, intent-gate trainer (logistic regression → ONNX, threshold for 
 held-out people; hard safety rules stay on top), weight-network trainer (numpy, starts at rule weights, saved
 only if better on held-out people), FastAPI server, `run_server.bat`, `tools\pretrain.bat`, `tools\train_all.bat`.
 
-Tests: 130 total, all pass (10 Dec evening, after the camera / wake word / orb work). Benchmark BENCH_EXIT=0 (ONNX CPU ms: cnn 0.20, gru 0.30,
+Tests: 329 total, all pass (17 Dec). Benchmark BENCH_EXIT=0 (ONNX CPU ms: cnn 0.20, gru 0.30,
 transformer 0.24, stgcn 1.44).
 
 **First live run (9 Dec, camera + mic + Whisper on cuda + qwen3.5:4b):** all pre-flight items ok except
@@ -265,6 +277,458 @@ overlapping that span (+0.6 s echo tail, auto-expire 20 s) are dropped (`speech/
 - Not testable from here: playing speech through the laptop speakers never reaches the mic (Windows echo
   cancellation removes it), so the live voice path still needs a real person. Watch `asr` events:
   they now log `peak_db`, `floor_db`, `dur_s` to tune the microphone.
+
+**Speech accuracy + pointing pass (10 Dec night, after Varun: "voice to text slow and wrong", "can't get the
+cursor where I want; when I switch from pointing to loop the cursor moves away").**
+- Whisper's `hotwords` (the scene word list) made it much WORSE: 47-107% word errors on quiet speech in a
+  benchmark of 20 TTS clips (it continues the list instead of transcribing). Replaced by a natural-sentence
+  `initial_prompt` (`scenario.ASR_PROMPT`): 0% errors on 20 held-out phrases at speech -40/-48 dBFS with noise,
+  same ~190 ms. It added no hallucinations on noise-only clips (0/12 pass the filter, same as before).
+- Vosk is now only used when Whisper is not running. Before, every utterance Whisper rejected as noise went to
+  Vosk's fixed command grammar, which forced chatter into commands (live log: 82 of 152 utterances; "delete
+  delete", "separate", "clear clear" from side conversation).
+- Live Whisper is fast on commands (median 198 ms for < 1.5 s utterances); the 500-600 ms seen in logs were
+  6-12 s stretches of conversation. `max_new_tokens=128` stops noise loops ("good good good ...") holding the queue.
+- Semantic end of turn: when the live (Vosk) words already form a whole plain command or the answer to a
+  question (`understanding.sounds_complete`), the utterance ends after 0.3 s of silence instead of 0.45 s.
+- **Point to lock** (`perception/lock.py`): point at a part for 0.6 s (a ring fills around the cursor, soft
+  tick) and it stays locked (highlight + "Locked" callout). Gestures, "this", and spoken commands that name no
+  part act on it, even after the cursor drifts while forming the gesture; a part named in words still wins;
+  pointing at another part for 0.6 s moves the lock; pointing at empty space for 1.5 s releases it; `reset`
+  clears it. Demo mode only (the test canvas measures raw pointing). Logged as `info.locked` per decision.
+- Cursor now follows the index KNUCKLE (landmark 5) instead of the fingertip (curling the fingers into a gesture
+  moved the tip ~10% of the screen), region 0.25-0.75 x 0.22-0.67 of the image (was 0.2-0.8 x 0.1-0.7: less arm
+  travel), One Euro min_cutoff 0.8 / beta 0.08. The intent gate's "hand raised" region is unchanged
+  (`TRACKING.intent_region`). Untested with a person: tune `cursor_region` in `common/config.py` if the reach
+  feels wrong.
+
+**Gesture UX pass (11 Dec, after Varun: "gestures aren't working how I want").** Log of the 10:41 session:
+recognition was fine (loop/swipe/pinch/fist at 0.9+), the experience was not: a wave fired 40+ times in 5 min from
+normal movement and switched the system off, then 25 gestures were silently ignored ("system is off"); every pinch
+exploded the engine; both hands / the return stroke fired a second action; nothing showed what was read.
+- Wave only switches ON (`gates.EngagementToggle.on_wave`). A gesture or command while paused gets a toast
+  ("I'm paused. Wave or say Hey Nova to start."), at most every 6 s.
+- Pinch = tap (`runtime._on_tap`, `scenario.TAP_GESTURE`; event `tap`; UI `lib/handTap.ts`). Uses the trained
+  pinch_drag class: a landmark-only pinch detector fired on 9-12 of 36 recorded "none" clips (resting hands), too
+  many for a direct action. Not scored by the equation (a direct touch, like a mouse click); logged as action how="pinch".
+- Action chips (Remove / Replace / Tighten / Mark) on the selected part's callout; the procedure's next one is
+  highlighted. Tap, pinch on one, or say it.
+- 1.0 s cooldown across both hands after a gesture is acted on (`GESTURE_COOLDOWN_S`; thumbs and wave exempt);
+  the ignored one is logged with `ignored: "cooldown"`.
+- Cursor tag ("Loop · Inspect") for 1.5 s after each gesture, gesture guide card (top-left of the 3-D view,
+  hand button in the view dock), intent gate "hand raised" area widened to x 0.1-0.9.
+- Exploded view: voice ("explode", "open up") or the view dock button.
+
+**Teammate data + stranger training (11 Dec).** Pavan's recordings (two more people, `P01`+`P02` = one
+person) imported with `learning/import_pavan.py` (`tools\import_teammate_data.bat`) as `data/clips/pv_person1`
+(603 clips) and `pv_person2` (392); 4:3 aspect confirmed from bone lengths. Gaurav (276) gestures differently:
+his swipes move the wrist ~0.1 of the frame (theirs ~0.4), his wave is a big arm wave (theirs a wrist wave).
+The interim (Gaurav-only) model on them, replayed live: recall 47-48%, wrong 28-30%, false fire on 'none'
+66-82%. Two training fixes:
+- With < 4 people a whole validation person left each LOPO fold training on ONE person (pv_person1: 7%
+  accuracy). Now validation = 20% of every training person's takes (`train.split_holdout`; a take and its
+  crops, and 'none' windows of one session/minute, stay together). Final model trains on all 3 people.
+- tau calibrated on people the model trained on is too low for strangers. Each fold now replays its held-out
+  person at confidence floors `train.TAU_FLOORS`; `select_best` ranks recipes at their best floor and the
+  final model gets `--tau-floor`. Probe (cnn, Jester init + 400 Jester/class): floor 0.95 → live recall 54%,
+  wrong 15%, false fire 17% (none at the calibrated tau: 57% / 21% / 30%). Pooled confusion: 'none' read as
+  swipe_down / swipe_left is the main false fire; point is often missed (harmless: point only aims).
+- Honest status: cross-person gesture recognition with 3 people is far from product grade. More people
+  (5-8) is the biggest lever; voice + point + pinch stay the reliable path for strangers.
+- **Active model 12-17 Dec (replaced 17 Dec by a 6-seed ensemble, see "Strangers at ~90"):** cnn, Jester init + 400 Jester clips/class, trained on all 3 people
+  (`--final --tau-floor 0.95` → tau 0.975). Replayed on every recorded take (mostly seen in training, so
+  optimistic): pv people wrong 2-4% / false fire 1-4% (interim: 28-30% / 66-82%), recall 53-61%; Gaurav
+  85% / 0% wrong (interim 97% / 3%). Weakest: swipe_down (8-40%). Interim kept in
+  `models/gesture_backup_interim_11dec`. A full `train_all.bat` run was killed with the 11 Dec session and
+  is still to do. A YouTube "hand gesture" playlist was checked: 84 unrelated demo videos, unlabelled, not
+  usable.
+
+**Voice in a talkative room (12 Dec, from the 11 Dec 11:39 log: ~200 utterances, nearly all other
+people talking, some in another language).**
+- Chatter executed "remove EGT probe 2" ("After conversation. If you do have a conversation, there is a
+  new number."): the LLM alone read a command. Now (`understanding.py`) an LLM-only command in a sentence
+  > 8 words with no command word and no engine word (`part_words - GENERIC_PART_WORDS`) is conversation;
+  and a HIGH-tier command only the LLM heard (`keyword_backed` False, no gesture for it) becomes confirm.
+- "Undo. Undo." facing the screen was refused (signal 0.234 < 0.25: Whisper word conf 0.44). Now when the
+  keyword parser and LLM agree, ASR confidence counts as ≥ 0.7 (`runtime.AGREED_ASR_FLOOR`), and short
+  pure commands (only command/part/number/filler words) take the keyword fast path from ASR conf 0.4.
+- Lip check: speech is dropped before the LLM when a face is in view for ≥ 60% of the utterance and its
+  jaw/lower lip hardly moved (p90-p10 of `runtime.mouth_openness` < `service.LIPS_MIN_ACTIVITY` 0.03; a
+  silent face measured ~0.01 on this laptop; mouthPucker/Funnel are excluded: they jump 0-0.69 with no
+  speech). Unknown (no face) = kept. Logged as `lips` in every `asr` event: tune from real sessions.
+- Speech bench after these changes: hybrid 99.0% correct, 0% dangerous (unchanged). Whisper beam 5 tested:
+  no gain in noise (20/20 both), worse with a second talker (16 vs 17/20), +45 ms: stays beam 1.
+- WebRTC noise suppression (Google's) has no Windows wheel for Python 3.12 (needs a C++ build); noise
+  suppressors keep other people's speech anyway. A cloud model (Gemini Live) would need internet + key.
+- Gesture intent region widened to x 0.05-0.95, y to 0.85 (+0.25 margin in the runtime): swipes at 0.97-0.99
+  confidence were rejected as "hand outside the active area".
+- `logs/trace_<session>.jsonl`: cursor, pointing, hover part, lock, dwell, each hand's wrist/cursor at ~15 Hz,
+  to diagnose how pointing feels.
+
+**Cursor + loop pass (12 Dec afternoon, from the 12 Dec session log + trace: "loop doesn't loop what I want").**
+- Trace (28.6 min): two hands in view 77% of the time; the cursor followed the resting right hand (wrist y
+  0.62-0.80) while Varun pointed with the left, so it sat at the right/bottom edge ~30% of the time. Now the
+  **active hand** drives the cursor (`hands.HandTracker.order_active`): the raised or pointing hand
+  (`hand_activity` = height, +0.12 if pointing) takes over after 0.25 s with a 0.06 lead; ties go to the
+  dominant hand. Each hand's cursor region is shifted 0.1 towards its own side (`TRACKING.cursor_hand_shift`).
+- Loops landed on the wrong part: the loop motion itself moved or released the lock. A gesture's t_ref is now
+  its START (`g.times[0]`), the lock is read from a lock history at that time and restored if the motion
+  changed it.
+- Sure, fast swipes (conf ≥ 0.95) were rejected as "too fast": limit 30 instead of 12 for them (`gates.py`).
+- A wave while already on is ignored (logged `ignored: "already on"`).
+- Nova told Varun to remove blade 7 after it was replaced: its facts now list done steps and part status
+  (`scenario.context_text`), and the prompt says never to repeat a done step.
+- Captions show "Listening…" while talking (rough live words were confusing); chatter is not captioned.
+
+**Wake word + hearing + sticky pointing (12 Dec, after Varun: "make Hey Nova like Hey Google, don't
+always listen"; "it can't tell titan from tighten"; "still hard to get the cursor where I need").**
+- **Wake-word mode (default):** speech is acted on only if it starts with the name ("Hey Nova, inspect
+  blade 7"), comes within 8 s after a bare "Hey Nova" (one request per call), or answers an open question
+  (yes / no / which one, Nova's offers). Everything else is dropped in `speech/service.py: _wake_gate`
+  BEFORE the LLM (logged `dropped: "not called"`), so room talk costs nothing and shows nothing. Orb tap =
+  "Hey Nova". Gate: `runtime.speech_open`. Old behaviour: `--always-listening`. Only filler words may come
+  before the name ("I told Nova..." is not a call); "Hey Noah/Nover/Novo" count as the name after a call
+  word (`live.canonical_call`). Idle UI hint: "Say “Hey Nova”".
+- **Misheard words** (`understanding.MISHEARD`, applied before parsing, LLM and caption): titan → tighten
+  (12 Dec log: "Titan fan blade 7" ran inspect), bold → bolt (benchmark: "tighten bold 4" went to blade 4).
+- "Go to EGT probe 2" was refused 3 times (LLM read next_step, signal 0.18): "go to", "open", "select",
+  "pick", "find", "show" are now inspect synonyms ("open up" stays explode; a word inside a matched phrase
+  is not counted again, `KeywordParser.all_commands`). Speech bench: hybrid 99.0% / 0% dangerous.
+- **Sticky hover** (`perception/lock.py: StickyHover`): the 12:02 trace (active-hand cursor working: left
+  hand 88%, edges 2%) still had the hovered part changing every 0.27 s (median) between neighbouring blades
+  (~0.04 apart, cursor wobble p90 0.035). The part under the cursor now holds until the cursor is 1.6× its
+  hover radius away, and a same-size neighbour must be 0.015 closer to take over; a smaller part on top of
+  a bigger one still wins at once. The UI highlight uses it (`state.lock.hover`), so what is lit is what a
+  gesture or the lock will use. Synthetic ring test: > 3× fewer changes.
+
+**Nova as an agent (12 Dec, Varun: "make Nova like Jarvis, a full agentic AI, not just one that works").**
+- Nova now acts with tools (`assistant/tools.py`, Ollama tool calling on qwen3.5:4b): `do_action` (any
+  command + part), `part_info` (part number, status, sensor, fault + steps), `add_note` (into the report),
+  `set_view` (X-ray on/off, home camera; UI event `view`). Up to 4 tool rounds per request
+  (`chat.Assistant._agent`), sentences still streamed; while a tool runs the UI shows what it is doing
+  (`assistant` state `acting`, e.g. "Tighten fan case bolt 4").
+- Same rules as voice (`runtime._agent_action`, run on the decision loop via `_on_loop`): sign-off/reset only
+  for the verified technician (starts the face check), irreversible steps and HIGH-tier steps the user did
+  not name in words open the normal confirm sheet (the model is told "Waiting: ..."), "this/it" = the
+  locked / pointed part, else it asks which part.
+- Routing: questions, small talk and multi-step requests ("tighten bolt 4 and then mark it", a command
+  plus "then"/X-ray/note) go to Nova; a single plain command keeps the fast fused path (voice + pointing).
+- Live check (real model, no camera): two actions in a row 1.9 s, explode + X-ray 1.5 s, part status 0.9 s,
+  note 1.4 s, general knowledge 0.4 s, next step / undo ~1.1 s. Fixes found on the way: one context size
+  for every LLM call (`llm.NUM_CTX` 8192; a different size made Ollama reload the model, 10 s and a
+  fallback answer; the agent prompt is ~3.2k tokens); the model asked "do you want to proceed?" instead of
+  acting (prompt: never ask first, the app confirms risky steps); it copied a "[actions: ...]" memory note
+  into speech (removed; recent actions are in the facts; bracketed text is never spoken).
+- Limits: a 4B local model: general knowledge is OK for short questions but not expert-level, and it has
+  no internet (no weather, news, web search).
+
+**"Nova isn't responsive at all" (12 Dec, 13:16-13:20 log).**
+- 5 "Hey Nova" in a row were dropped by the hallucination filter (Whisper word confidence 0.10-0.34, but
+  -26..-30 dB: clearly the user) and the live Vosk spotter missed them: no chime, no answer. Now a call is kept
+  if ≥ -42 dB and conf ≥ 0.08 (`service._loud_call`); more spellings of the name (`live.NAME_SOUNDALIKES`);
+  the `asr` event logs `live` = what the Vosk spotter heard (tune the spellings from it).
+- Every addressed request first waited 1.9-2.6 s for the interpretation LLM, then Nova. Now (wake-word mode)
+  anything addressed that is not a plain fast-path command goes straight to the agent
+  (`interpret(agent=True)`, source "agent"; typed text too). Plain commands keep the fused fast path.
+- "Can you fix the whole EGT probe 2 thing yourself?" got "I cannot perform repairs": prompt says it can,
+  plus `do_step` (the fault's current procedure step with its own action), next/previous step at most once
+  per request (it once "fixed" a fault by pressing next step 5 times), temperature 0 (same request, same
+  actions), "act first, talk after". When an action needs the user's OK, Nova stops and says a fixed
+  sentence ("To remove EGT probe 2, say yes or give a thumbs up.") instead of claiming it was done.
+  Questions ("what should I do next?") get look-up tools only (`ask(read_only=True)`): the model had
+  answered it by running next step and opening a remove.
+- Live (3 runs each, identical): fix EGT 2 → inspect + confirm remove 1.1-1.4 s; loose bolt 1.1 s; check
+  probe 3 → inspect 1.2 s; tighten + mark 1.8 s; small talk 0.3 s; exploded view 0.7 s; what next 0.5 s
+  (no action); mark + note 1.8 s.
+
+**Fixes from the 12 Dec 13:31-16:12 session + Jarvis work (13 Dec).**
+- DANGEROUS, fixed: a Whisper "Thank you." from faint room noise (-55 dB, word conf 0.71) confirmed
+  "remove EGT probe 2". Now (1) a yes/no/choice counts only if the speech started at most 0.5 s before
+  the question appeared (`runtime.answers_pending`, also in the wake-word gate `speech_open`), (2) an LLM
+  "confirm" needs an affirmative word (`understanding.AFFIRM_WORDS`; "thank you" never is), (3) "thank you",
+  "bye", "you" below -46 dB peak are dropped as noise (`SpeechService.quiet_filler`).
+- Face ID flipped Gaurav <-> Guest every few seconds (scores 0.21-0.62 vs accept 0.45), restarting the face
+  check and blocking sign-off. Now the signed-in person stays while their own score is >= 0.30 and still the
+  best (`runtime.FACE_KEEP_SCORE`), Guest takes over only after 12 identifications in a row
+  (`FACE_GUEST_FRAMES`); back within 30 s keeps the conversation (`FACE_RETURN_S`) but NOT the face check.
+  Security review: the relaxed keep-score only stops the on-screen flicker; sign-off/reset need liveness this
+  session AND a full-strength match (>= 0.45, `res.user`) in the last 3 s (`FACE_STRICT_S`, `operator_verified`).
+- "loop" fired on a still pointing finger (0.98) and inspected the wrong part. Replay of all 1,265 takes:
+  every real loop moves the fingertip >= 2.7 hand lengths, the 10 bad ones <= 0.8. The recogniser now needs
+  motion for motion gestures (`recognizer.MOTION_MIN`: loop fingertip 1.5, swipes/wave wrist 0.3); a refused
+  window does not start the refractory period, so replay recall is unchanged (54 loops, now all real).
+- The lock was refused because the raw nearest-part test (HP turbine) disagreed with the lit part (EGT probe 2).
+  Lock checks now use the lit (sticky) part (`PointerSample.hover`, `_hover_of`); a lit part smaller than the
+  part the cursor maths prefers wins (`_lit_wins`); same-size neighbours keep the "which one?" question.
+- "Now replace it" right after removing EGT 2 asked "which part?". "It"/a bare command with nothing pointed,
+  locked or named now means the part acted on in the last 60 s (`_referent`, decision `info.referent`).
+  Naming the part while "which part?" is open takes the keyword fast path (was 2.6 s via the LLM, which lost
+  the part and let the question expire).
+- `asr` events of dropped speech were only sent after the next accepted utterance (hours late, out of
+  order): the speech pump now drains them every 0.2 s.
+- Toast for an unverified reset said "Sign-off needs..."; now names the action.
+- **Coach** (`proactive.COACH_TIPS`): the same difficulty twice within a minute -> one fixed tip
+  (speaking without "Hey Nova" while the person in front's lips move and the words hold a command
+  (`asr.missed_call`); asked "which part?"; parts too close; not heard; unsure gesture). At most every 3 min
+  per kind, 3 per session, not while muted. Guest greeting in wake-word mode says "Say Hey Nova".
+  Greeting by time of day.
+- **Jobs carry on** (`runtime._continue_job`): "Hey Nova, fix the hot EGT probe" -> after each yes to a risky
+  step the next steps run without a model call, stopping at the next consent or at sign-off (verified
+  technician only). Nova's facts include the app's last decision in plain words (`chat.decision_text`), so
+  "why did you ask me that?" gets a real answer.
+- **The job survives a restart**: saved to `data/workorder.json` after every change (atomic), resumed at
+  start; `--fresh-job` starts a new one. A damaged file = fresh job.
+- **Video importer** for friends' gesture videos (`learning/import_videos.py`, `tools\import_videos.bat`,
+  videos in `data\videos\<name>\point.mp4 ...`, filming guide sent 13 Dec): MediaPipe per frame, reps cut
+  where the hand leaves view, raising/dropping the hand trimmed, best window per rep, mirroring from the
+  swipe_left direction or the right-then-left hand order, clips to `data/clips/vid_<name>/`, then a
+  stranger test of the active model on them (`results/import/<name>.json`). `--delete-videos` keeps the
+  privacy promise. Checked on rebuilt "videos" of real takes (mirroring, hands, counts right; replay recall
+  as on the originals) and on a real video (763 frames in 14 s).
+- Speech bench after these changes: hybrid 99.0% correct, 0% dangerous (unchanged).
+- **Reminders and timers** ("Hey Nova, remind me in 10 minutes to re-check the torque", "set a 30 second
+  timer", "forget the timer"): tools `set_reminder` / `cancel_reminders` (`assistant/tools.py`), kept in
+  `runtime._reminders` (max 5, up to 4 h, not saved across restarts), said when due even while muted; one
+  that names a part offers to open it ("... Shall I open it?" = a `suggest` pending). The setup-screen
+  "Reset work order" also clears reminders and the part "it" refers to (`runtime.forget_visitor`).
+  (topic `reminder`, waits up to 15 s for Nova/TTS to finish), listed in Nova's facts. Words about later
+  (`understanding.LATER_WORDS`: remind, timer, minutes...) never take the fast path, so "remind me in 5
+  minutes to check bolt 4" is not done now. Live findings fixed on the way: the model set a reminder and
+  then cancelled all of them unasked (cancel is now only offered when the user's words say cancel/forget/
+  stop..., `tools.CANCEL_RE`, and refused otherwise), and it once called the same tool 5 times in one request
+  (an identical call is never run twice per request, except `do_step`; if the model then says nothing, the
+  tools' own Done sentences are spoken). Agent regression (8 requests x 3) unchanged.
+- Wake word: the call heard as one word ("hanover" from the live spotter, "Hand over." from Whisper) counts
+  as "Hey Nova" (`live.MERGED_CALLS`; "hand over" only as the whole utterance). Nova's facts carry the date.
+- **Help for a lost stranger:** "help", "I'm lost", "how does this work", "what can I say" (`chat.is_help_request`)
+  go to Nova read-only (live: "help" made the agent inspect fan blade 7); the prompt's how-to-use text was
+  corrected (start with "Hey Nova" or tap the orb, point and hold to lock, fist = reset the whole job,
+  technician only). Answers never start with Nova's own call ("Hey Nova, ..."). First command said without
+  the name while the person's lips move: an on-screen hint at once ("Start with “Hey Nova”..."), at most
+  every 20 s; the spoken coach tip stays for the second time.
+- Spoken answers stop after 4 sentences (`chat.MAX_SPOKEN_SENTENCES`; live, "give me a status update"
+  read a whole list), line breaks flattened; a status update = open faults + next step in two sentences.
+  "Which fault is the most urgent", "what torque does bolt 4 need" (which/what + noun + is/does...) are
+  questions (look-ups only). Speech bench: hybrid 99.0% / 0% dangerous, keywords alone 80.4%.
+- Questions from the fused path are said aloud in a few words (`runtime.question_text`, topic `question`):
+  "Remove EGT probe 2?", "Which part to remove?", "Fan blade 7 or Fan blade 8?". Before, only the sheet appeared, so a
+  user looking at their hand missed it. Short on purpose: speech overlapping the app's own voice is dropped
+  as echo, so a long prompt would swallow a quick "yes". Agent questions keep their own Waiting sentence.
+  A spoken command too faint to act on (signal gate) gets "Sorry, say that again?" aloud and an 8 s window
+  in which the repeat needs no "Hey Nova" (was a silent toast, and the repeat was dropped as not called).
+- Every on-screen instruction now matches wake-word mode: start screen "How it works", gesture guide and
+  coach tips all say "Hey Nova, ..." (they taught bare commands, which are dropped); the status pill after
+  switching on no longer says "wave again to pause" (a wave only switches on since 11 Dec). A soft two-note
+  sound plays on every action carried out (`tts.doneSound`), a three-note chime when a reminder is due.
+- Nova moves the 3-D camera: `set_view` zoom_in / zoom_out / turn_left / turn_right / turn_around (+ X-ray,
+  home); `view` event fields `zoom` (+1/-1) and `rotate` (degrees), `viewState.zoom/rotate` in the UI. Live:
+  "zoom in", "turn the engine around", "show me the back", "rotate it to the left" all right, 0.8-1.7 s.
+- Nova's prompt 4,060 -> 3,420 tokens: the 53-part enum only in `do_action` (`part_info` / `add_note` take
+  the id as text; `runtime.resolve_part` also accepts "fan blade 9", "Blade-9"). Measured: prompt evaluation
+  831 -> 716 ms per model call (each agent round is one call). Ollama's prompt cache only helps an identical
+  prompt with this hybrid model (42 ms), not a shared prefix, so moving the live facts would not help.
+
+- **Conflict trials were broken by the wake word (fixed 13 Dec, before any real session):** test mode still
+  required "Hey Nova", so every voice trial ("mark target 4") would have been dropped as not called, and
+  typed/multi-step speech went to Nova's agent instead of the scored fusion. Now the wake gate and the agent
+  route apply only in the demo scene (`speech_open`, `agent_fn`, typed text). A session also switches the
+  system on (a paused system made every trial "missed"). Step-by-step for running trials with friends:
+  `docs/TRIALS_GUIDE.md`.
+
+- **Nova never goes silent and stops saying a bare "I don't know" (13 Dec):** general questions (science,
+  history, maths, how engines work) are answered from the model's own knowledge, approximate figures marked
+  as such; job data (part numbers, torques, readings) still only from the live facts, else it says where to look.
+  A model failure mid-answer keeps the sentences and actions already done (`chat._agent`/`_stream`); broken
+  tool-call JSON becomes an empty call (`llm.tool_args`); with the model down, `runtime.offline_answer` answers
+  from local data (help, part card, time, open faults + next step). Agent regression unchanged (10 requests x 2).
+- **Nova's cloud brain (13 Dec, `assistant/cloud.py`):** when an Anthropic API key is set and the internet works,
+  Nova (chat + agent tools) runs on Claude (`claude-opus-5-5`, effort low, server-side refusal fallback
+  on); every request falls back to the local qwen3.5:4b the moment Claude fails before speaking (no internet,
+  no credit, timeout 3 s connect / 15 s read), Claude is then skipped for 60 s and re-checked in the
+  background (free Models API call). Speech understanding and the fused fast path stay local. Sent: the
+  question, last turns, the job facts; never audio/video/faces, and enrolled people's names are replaced
+  by "the technician". Pre-flight item `assistant_brain`; answer `source` "cloud" / "llm" / "fallback".
+  Key: `tools\set_claude_key.bat` (stored with `setx` as `NOVA_ANTHROPIC_KEY` in the Windows user environment, not in the repo;
+  its own name so Claude Code never picks it up).
+  `--no-cloud` = local only. Not yet measured live (no key on this laptop yet): latency per agent round.
+- **Free cloud brain (16 Dec, `assistant/free_cloud.py`):** no Claude key yet, so Nova can use a large open model on a
+  free API tier (Groq by default, e.g. gpt-oss-120b / Llama 3.3 70B; Google Gemini's OpenAI-compatible endpoint
+  too). `cloud.CloudChain` tries Claude, then the free model, then local qwen3.5:4b; one that fails before speaking
+  (offline, free limit reached: HTTP 429) is skipped for 60 s. Same privacy rule as Claude (names redacted, only
+  question + turns + fictional job facts; free tiers may keep prompts). Key: `tools\set_free_key.bat` (setx
+  `NOVA_FREE_KEY`, `NOVA_FREE_URL`; optional `NOVA_FREE_MODEL`). Model picked from the provider's list
+  (`pick_model`, never an embedding/speech model). Live (Groq key set 16 Dec): gpt-oss-120b, 0.4 s to a
+  first word; "fix the whole EGT probe 2 thing" -> inspect + confirm remove in 3.4 s. But Groq's free tier is
+  100 requests/day and 8,000 tokens/min for every model, and one agent request (~3,400 tokens per round, 2-4
+  rounds) uses most of a minute: the 2nd request in a row got HTTP 429. So two free slots: slot "2" (Google
+  Gemini, much higher token limits; `NOVA_FREE2_*`) is tried before slot "" (Groq, `NOVA_FREE_*`);
+  `set_free_key.bat` option 2 fills slot 2. Free limits count per MODEL (Gemini: 20 requests/day each), so each
+  slot rotates (17 Dec): a 429 marks that model spent until its limit resets (read from "retry in 14h1m14s",
+  `retryDelay` or `retry-after`; else 1 h for a daily quota, 60 s otherwise) and the next offered model of
+  `PREFERRED` answers (`model_order`, up to 6); a 400 with `reasoning_effort` is retried once without it.
+  All spent = slot not ready, next slot / local at once. Live: gemini-3-flash-preview spent -> gemini-2.5-flash answered.
+- **Nova online (17 Dec, `assistant/web.py`):** tools `weather` (Open-Meteo, no key; the place named or remembered,
+  else "here" = the browser's location after the user allows the browser's own prompt (`location_request` event ->
+  UI `navigator.geolocation` -> WS `location`; kept for the visit only, a refusal is not asked again that visit;
+  `runtime._weather_here`; waits only 2.5 s, then Nova says "allow location at the top left, or tell me your
+  city" and the weather follows on its own when allowed: live, a 20 s wait for an unseen prompt cut answers to
+  "I don" / "Live data"; once allowed, the page sends the location quietly on connect; tool time no longer
+  counts against the answer's time limit), else `NOVA_CITY`, else Nova asks; never a guess: a "London" example in the tool
+  description made the model answer London's weather to a user in Bengaluru), `news` (Google News RSS, no key; edition from `NOVA_REGION`, else the time
+  zone: India), `web_search` (Tavily if `NOVA_SEARCH_KEY`, free 1,000/month; then Gemini Google Search grounding,
+  which has NO free allowance on the current key: 429 on every model; then a Google News search of the question).
+  All three are look-ups (offered to questions too), cached 10 min, never raise ("Failed: ..." -> one plain
+  sentence), off with `--no-cloud`. Key/city: `tools\set_search_key.bat` (check: `python -m tools.check_web`). Live:
+  weather 4.3 s, news 3.5 s end to end on Gemini. Also fixed: Nova said "I run offline" while answering from Gemini
+  (prompt wording), and Claude was retried every 60 s with no key set (now only `NOVA_ANTHROPIC_KEY` is used).
+- **Wake-word mode, small talk needs the name (17 Dec):** speech heard only because a question was open is an
+  answer or nothing; facing the screen no longer sends it to Nova ("I should still have it somewhere here" during
+  Nova's offer made the agent open a part). `--always-listening` keeps the old facing rule.
+- **Self-learning (17 Dec, `canvas_app/selflearn/`; Varun chose: all four loops, learn from EVERYONE incl. guests,
+  nightly automatic).** Only with logging on; `--no-learning` = off. Pre-flight item `learning`; the start screen
+  says it learns from use (hand points + spoken commands kept on the laptop).
+  - Nova's memory (`memory.py`, tools `remember` / `forget_memory`, `data/learned/memory.json`): per signed-in
+    person + "workshop" facts; a guest's memories last one visit (`new_guest` on a new guest / reset); forget only
+    when the user's words ask (`FORGET_RE`). Live: remembers, uses the remembered city for the weather, forgets.
+  - Misheard words (`words.py`): a failed spoken command ("say that again", no command) and a working repeat
+    by the same person within 12 s -> one-to-one word swaps onto command/part words; learned after 3 repeats
+    (5 for HIGH-tier words), never onto sign-off/reset/yes/no; applied in `understanding.fix_misheard`
+    (`set_learned_misheard`), `data/learned/words.json`.
+  - Outcomes (`tracker.py`, fed by `_decide` and the `pending` / `action` events): executed and not undone in
+    15 s, confirmed, or the chosen option = right -> `data/learned/outcomes.jsonl` (trials format, `gt_key`);
+    undone / answered no = wrong. A trained gesture behind a right decision -> clip of that gesture, behind a
+    wrong one -> "none" clip, `data/clips/auto_<person>/` (guests: `auto_guest_<date>`), landmarks only,
+    max 300/day, 60 per gesture.
+  - Nightly (`nightly.py`, `tools\nightly_learn.bat`, scheduled by `tools\install_nightly.bat` as Windows task
+    "Nova nightly learning", 3 am, mains power only, wakes the laptop; installed 17 Dec;
+    `uninstall_nightly.bat` removes it): skipped while the app runs (port 8765); with >= 40 new clips it trains
+    the live recipe (6 cnn seeds + ensemble), scores it with `stranger_eval.fit_strangers` and puts it live only
+    if recall / precision / ignored are each >= live - 0.005 and the sum is higher (backup
+    `models/gesture_backup_nightly_<date>`, last 3 kept; intent gate retrained); then `train_weights --live`
+    (saves only if better on held-out people). History: `data/learned/nightly.json`; log `tools\nightly_learn_log.txt`.
+  - Fixed on the way (live): Gemini's stream sends tool calls without an index, so two calls were glued into
+    "rememberremember" and the next request failed (`free_cloud._call_index`); a model repeating a sentence
+    ("...light wind.Clear, ...") is never spoken twice (`chat._without_repeats`).
+- **Two hands hold the engine (17 Dec, Varun: "a gesture to zoom in and out and move left right").**
+  `perception/grab.py: TwoHandGrab`, rule-based (the trained classes are frozen): both hands open (>= 3 of 4
+  fingers extended), raised (wrist y <= 0.85), about level, >= 1.6 hand sizes apart, held STILL 0.5 s (each palm
+  within 0.035) = grabbed; then pulling apart / pushing together zooms (4.5 steps per e-fold of distance), moving
+  both sideways turns (260 deg per image width), up / down tilts (160 deg per height), like a mouse drag; a hand
+  closed / dropped / gone 0.3 s = let go. Why the hold-still: a relaxed resting hand reads as open on 58% of
+  recorded "none" frames and no hand-shape measure separated it from a deliberate palm; still + open + raised
+  for 0.5 s happened in 18.5% of one-hand "none" windows (both hands at once: not measurable, all clips are
+  one hand: try it live). Demo scene + system on only. While held and 0.8 s after, other gestures are ignored
+  (`gesture` event `ignored: "moving view"`). Events: `grab` {on} (logged), `view_move` {zoom, rotate, tilt}
+  ~15/s (not logged); `state.grab` {active, arming}. UI: `viewState.tilt`, "Holding the engine" chip
+  (`Overlays.GrabChip`, with a fill bar while holding still), guide row, Nova's help text.
+  Trained open-hand detector (Varun: "train it on Jester, HaGRID, IPN, as good as the others";
+  `learning/train_open_hand.py`): MLP 44-64-32-1 on HaGRIDv2 landmarks (open = palm / stop / stop_inverted /
+  four, closed = the other 30 classes incl. no_gesture), people split 80/20 by user id, mirror- and size-
+  invariant features (`grab.open_features`), numpy weights `models/grab/open_hand.npz` (rule = fallback).
+  Test people (39,190 hands): recall 0.998, precision 0.970 (finger rule: 1.000 / 0.313); only relaxed
+  no_gesture hands still read open (8%). Our recordings, share read as open: none 0.04 (rule 0.58), fist 0.04,
+  point 0.08, wave 0.63. Accidental starts on IPN strangers (`evaluation/grab_false_starts.py`, 120 videos,
+  65 min of non-gesture activity, ONE hand open + raised + still 0.5 s = upper bound for two hands): 0.40/min
+  (rule 2.89/min); IPN's deliberate open-palm gestures arm 9-14/min. Jester has no two-hand open-palm class and
+  no public set has this gesture, so the motion part (zoom / turn) is tracking, not recognition: not trained.
+- **Live test 18 Dec 17:59 (on battery, ~8 fps): "the grab isn't read as well as the others, Nova not responsive".**
+  Log: twice "Hey Nova" then the request was dropped by the lip check ("lips still 0.021/0.022", -31 dB, Whisper
+  conf 0.55-0.85): Nova looked dead. The lip check no longer applies to speech addressed to Nova (the name in
+  it, or right after a call: `service._called`, runtime `called_fn`). Grab: 9 grabs of 1.4-6.9 s each, let go
+  by single missed frames (0.3 s = 2 frames at 8 fps), turning only 12-23 deg, and raising the hands fired a
+  swipe_left that ran UNDO. Now: per-hand open score smoothed with hysteresis (stays open down to 0.5 x the
+  threshold), a missed hand < 0.25 s doesn't restart the hold, let go after 0.5 s, once held the hands may come
+  close (zoom out) or low (wrist <= 0.97) without letting go, gains 6.5 zoom / 420 deg turn / 240 deg tilt;
+  gestures are ignored while arming, a gesture-only episode waits while both hands are arming, and one from the
+  1.5 s before a grab starts is dropped (`runtime._on_grab_start`).
+- **Faster answers (17 Dec, Varun: "it's taking too long").** Live log: a weather question took 10-15 s (two
+  model rounds on the ~4k-token agent prompt; gemini-2.5-flash waited 4-10 s for a first word on it, ~1 s on a
+  short prompt). (1) Plain weather / news questions are answered by the app itself (`assistant/quick.py`,
+  `runtime._quick_for`): place from the words ("in Pune", "Pune weather"), else the browser's location, else a
+  city in Nova's memory, else `NOVA_CITY`, else it asks for the location without waiting; "tomorrow" = tomorrow's
+  forecast; news = 3 headlines without sources. Two places, other days, reminders, part words -> the agent as
+  before; a failed look-up -> the agent. `assistant` source "web". (2) Questions with no engine / job / app word
+  (`runtime._about_job`, unsure = job) get `chat.GENERAL_PROMPT` (persona, time, memory, reminders) and only the
+  web / memory / reminder tools. (3) Web connections opened at start (`WebTools.warm`), kept alive 2 min.
+  Live, typed, gemini-2.5-flash: weather Chennai 2.6 s (new city), Delhi tomorrow 0.5 s, cricket news 0.2-1.1 s
+  (was 3.4-3.7 s), "who wrote Hamlet" 1.0 s, moon distance 1.0 s, "what should I do next" (full prompt) 1.7 s.
+- **Look to talk (15 Dec, from the 12 Dec 13:31-16:12 log: 131 utterances, 11 acted on; "Hey Nova" heard
+  as "angela", "handler", "hanover", "reno"; orders said facing the screen dropped as "not called").** In
+  wake-word mode a short plain order counts without the name when the person in front faces the screen
+  (>= 60% of the utterance |yaw| <= 35, |pitch| <= 30, `runtime.facing_screen`) and their lips move
+  (>= `LIPS_MIN_ACTIVITY`); also "help" / "I'm lost". Plain order = `understanding.plain_order`: one command,
+  <= 6 words, only command / part / number / "this" / filler words, no negation, question or "later" ("I told
+  him to remove it later", "let me open the door" stay talk). Questions, small talk and longer requests still
+  need "Hey Nova". No face or no camera = no look-to-talk. `transcript` events carry `look_to_talk`; status
+  counter `look_to_talk`. All hints (start screen, idle caption, gesture guide, coach tip, toast) now say
+  "look at the screen and say it, or start with Hey Nova".
+- **Public datasets in full (16 Dec, Varun: "use the whole datasets of both").** No public dataset has all 9 of
+  our gestures (loop and pinch_drag exist nowhere at scale), so each source covers what matches:
+  - HaGRIDv2 still hands -> held-pose clips (`learning/hagrid_clips.py`, `data/clips_hagrid`, 22,855 clips from
+    ~22,000 people: point 4,855 (one + point), peace / fist / none 6,000; none = 14 shapes such as palm, call,
+    three, like; look-alikes of ours (ok, grip, thumb_index, two_up, mute...) are never used as none). Photo
+    orientation (portrait / landscape, not recorded) from the palm shape vs our own palms (only clear hands kept:
+    93-100% right on point / peace / fist re-cast photos), hand side from chirality as in our recordings, and the
+    motion of a random real recording of the same gesture + tracker-like jitter. Replay check: the 12 Dec model
+    (never trained on HaGRID) read them peace 34%, fist 42%, point 10%, almost never a wrong class.
+  - Jester second pass (`jester_extract --set more`, `data/clips_jester_more`): Shaking Hand -> wave 4,146,
+    Turning Hand (counter)clockwise -> loop 6,128 (windows 22 frames ~1.8 s; mirroring from the base pass).
+  - IPN Hand (50 people at their own PC webcams, CC BY 4.0, `learning/ipn_import.py` -> `data/clips_ipn`):
+    B0A point, G05 swipe_left, G04 swipe_down, none = D0X non-gesture + throw up/right; clicks, zooms and
+    two-finger pointing are left out. 120 of the 200 videos downloaded (30 of 50 people; Google Drive's
+    quota blocked videos04/05): train point 1,169 / none 516 / swipes ~80 each; test (official split, other
+    people) point 491 / none 342 / swipes 36 each. Mirroring measured from the throw directions (flip).
+  - `train --extra` takes several folders, each with its own cap (`data/clips_hagrid/point:400`).
+    `tools\train_more_data.bat` = build + compare + select.
+  - LOPO cnn results (live score at the tau floor; current 12 Dec model `_jester_mix400` = 0.266):
+    `_jester_hagrid` (all HaGRID classes at 1500) 0.189: point +13 and peace +12 recall points, but fist -24,
+    loop -21 and more none read as point. The same recipe with seed 1 scored 0.154: with 3 people, seed luck
+    (±0.1) is as big as any recipe difference, so LOPO cannot rank recipes any more.
+- **Stranger test (16 Dec, `learning/stranger_eval.py`).** Replays people the models never trained on (IPN
+  test people + Jester validation people: point, swipes, wave, none) through the live recogniser. `--pick-tau`
+  chooses tau on half of the people (`person_of`/`half_of`, IPN people from the file name) and reports on the
+  other half. Findings:
+  - The 12 Dec model on IPN: recall 5%, wrong 9%, false fire 15% (score -0.43). Gestures are NOT reliable for
+    strangers yet; voice, point-and-hold and pinch stay the dependable path.
+  - IPN people point with a MOVING finger (fingertip travels a median 3.4 hand lengths, ours 0.06-1.8): the
+    model read it as loop (162/300). Our loop = drawing a circle with the index finger; Jester's "Turning
+    Hand" is rotating the whole hand, so it is no longer used as loop.
+  - Biggest error: a relaxed, half-curled hand reads as fist (none -> fist 105-131 of ~740; point -> fist 44).
+    Fist = reset (technician only): a gesture-only refused technician command is now silent (no toast, no
+    face check, `runtime._decide`); spoken "reset" still explains.
+  - Seed luck on strangers too: the same recipe scored -0.43 (seed 0) and -0.82 (seed 1).
+- **Answers (16 Dec):** `augment.py` adds finger-length jitter, foreshortening and, for pose gestures (point,
+  peace, fist, pinch_drag), a drifting never-circular hand path (`wander_path`); `train --aug-basic` = old
+  augmentation (ablation). `learning/ensemble.py` averages several trained models' calibrated probabilities
+  into one ONNX named `ensemble` (the runtime prefers it). An ensemble of 4 old models: -0.21 vs -0.30 for the
+  12 Dec model on the same people. Batch 3 (`tools/train_stranger.sh`, log `tools/train_stranger_log.txt`):
+  5 seeds x 2 recipes with IPN training people + a 2-seed control with the old augmentation, then ensembles.
+- **Strangers at ~90 (17 Dec).** Measured as Varun asked: recall (gestures caught), precision (right gesture
+  when one fires) and ignored (share of non-gesture clips on which nothing fires), on IPN test + Jester val
+  people; tau / per-gesture tau / frames-in-a-row chosen on the cal half, reported once on the other half.
+  - Nearly all remaining errors were IPN people's resting hands read as FIST (108 of 217 non-gesture windows;
+    Jester people were already at 94% ignored). Those hands sat at the bottom edge of the picture (wrist y
+    median 0.87; deliberate fists: ours 0.68 / p90 0.80, HaGRID 0.70 / p90 0.79). `recognizer.WRIST_MAX_Y`
+    {"fist": 0.84}: a fist counts only with the wrist above 0.84 of the image height (keeps 96.5% of our own
+    fists; set from the deliberate fists, the cal half had no resting fists to tune it on). r1_ens report
+    half: ignored 0.750 -> 0.835, precision 0.935 -> 0.950, recall unchanged. A "fist must be still" rule was
+    checked and rejected (wrist travel overlaps too much).
+  - Batch 4 (`tools/train_stranger4.sh`): all IPN training windows (`clips_ipn_big`: point 1,932, none 975),
+    HaGRID none 1,500 (hard negatives) + point / peace / fist 400, 6 seeds -> `r4_ens`. Report half:
+    **recall 0.854, precision 0.963, ignored 0.879** (fist 0.95, wave 0.91, point 0.82, swipe_down 0.81,
+    swipe_left 0.79) at tau 0.85, fist 0.99, 2 frames in a row. r124_ens (16 models): 0.859 / 0.948 / 0.818;
+    r1_ens: 0.865 / 0.947 / 0.806. The 12 Dec model on the same people: recall ~0.36.
+  - **Live since 17 Dec:** `models/gesture/active.json` -> `ensemble` (= r4_ens; `ensemble.json` carries
+    tau 0.85, `tau_class` {"fist": 0.99}, `confirm_frames` 2, read by `GestureRecognizer`). CPU cost 2.8 ms per window (6 models in one ONNX, measured with the app running). Gesture work frozen 17 Dec (Varun: "wrap it up"): no more training batches; only the nightly self-learning may replace it, and only if it scores better on strangers. Old model files
+    stay beside it; backup `models/gesture_backup_16dec`. Intent gate retrained on it (threshold 0.500;
+    held-out people: false activations 0-1.1%, deliberate kept 96.9-99.5%); backup `models/intent_backup_16dec`.
+  - Batch 5 (`tools/train_stranger5.sh`, 17 Dec): the same recipe on GRU, Transformer and ST-GCN, mixed with the cnn
+    seeds. Report half: r4mix_ens (9 models) 0.856 / 0.946 / 0.827, r4mix5_ens (5) 0.851 / 0.938 / 0.822: same recall,
+    more false fires than r4_ens (they reached 0.89 on the cal half: tuned there, did not carry over). r4_ens stays.
+  - Local brain: qwen3.5:9b checked against 4b on the speech bench: hybrid 97.1% / 1.0% dangerous / p90 2.0 s vs
+    4b 99.0% / 0% / 1.5 s. Stays qwen3.5:4b.
+- Learned intent gate active since the 13 Dec `train_all` (threshold 0.902; retrained 17 Dec, see above): real
+  gestures fire at >= 0.98 confidence and pass (p 0.93-0.95); unit tests pin the rule gate (`tests/test_runtime.make_rt`).
 
 ### Bugs found and fixed during the build (don't reintroduce)
 - (10 Dec) Every WebSocket message with a NaN (hand-speed features of a voice-only command) was invalid JSON:
@@ -335,7 +799,7 @@ overlapping that span (+0.6 s echo tail, auto-expire 20 s) are dropped (`speech/
 7. Conflict trials per participant → `train_weights`.
 8. ~~Evaluation scripts~~ written 9 Dec (section 7.8); they need trial and none-activity data to give results.
 9. Fill the report with results (`docs/final_report_updates.md`), rehearse, freeze on 11 Dec.
-10. Optional: ensemble of the 4 gesture models (runtime looks for a model named "ensemble"; not implemented).
+10. ~~Optional: ensemble~~ done 16-17 Dec (`learning/ensemble.py`; live model = 6-seed cnn ensemble, section 6).
 11. Housekeeping: `PROJECT_STATUS.md` is from before the backend (historical); this file supersedes it.
 
 ---
@@ -372,8 +836,9 @@ User id for clips = the enrolled profile id (or pass `user` in the request).
 Needs ≥ 3 participants. Training uses each recording whole AND cut into 1.0 s live-length windows
 (`dataset.window_crops`): the live recogniser only sees the last 1.0 s, and training on whole clips only
 measured 69% recognition in replay vs 98% whole-clip (swipes 0%). LOPO ablation for all 4 models with tags
-`_scratch`, `_hagrid`, `_jester`, `_jester_mix` (Jester cap 1500/class), `_jester_mix400`, `_jester_mix100`,
-`_jester_mix400_nocrops`. Each fold is also scored by replaying every held-out take frame by frame through the
+`_scratch`, `_jester`, `_jester_mix400`, `_jester_mix` (Jester cap 1500/class) (11 Dec: `_hagrid`,
+`_jester_mix100`, `_jester_mix400_nocrops` are commented out in the .bat to save hours). With < 4 people,
+validation is 20% of the training people's takes (see section 6, 11 Dec). Each fold is also scored by replaying every held-out take frame by frame through the
 real `GestureRecognizer` (`learning/live_eval.py`: live_recall / live_wrong / live_miss / live_false_fire /
 live_score = recall − 2·wrong − 2·false fire) and again after a 2-take quick setup (`personal_*`).
 Then `learning/select_best.py --final` ranks by live_score, trains the winner on everyone, writes

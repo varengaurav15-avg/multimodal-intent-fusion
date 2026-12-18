@@ -56,7 +56,8 @@ class ModalityEvidence:
 
     command_probs: P_k(command) over command names; None = no opinion (uniform).
     target_probs:  P_k(target) over target ids;     None = no opinion (uniform).
-    quality:       0..1 reliability of this input right now (noise, tracking, face...)
+    quality:       0..1 reliability r_k of this input right now (noise, tracking, face...)
+    t:             when this evidence happened (perf_counter s); None = unknown (no time weighting)
     """
     name: str                                     # "voice" | "gesture" | "gaze"
     command_probs: Optional[Dict[str, float]] = None
@@ -64,6 +65,7 @@ class ModalityEvidence:
     quality: float = 1.0
     present: bool = True
     detail: Dict[str, object] = field(default_factory=dict)
+    t: Optional[float] = None
 
     @property
     def informative(self) -> bool:

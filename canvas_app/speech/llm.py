@@ -16,6 +16,9 @@ from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Sequence
 
 DEFAULT_MODELS = ("qwen3.5:4b", "qwen3:4b", "llama3.2:3b")
+# ONE context size for every call: Ollama reloads the model (5-10 s) whenever it changes, and the
+# agent's prompt (facts + tools) is ~3.2k tokens before memory and tool results (12 Dec).
+NUM_CTX = 8192
 
 
 @dataclass
@@ -65,7 +68,7 @@ class LocalLLM:
 
     def _chat(self, messages: List[Dict[str, str]], schema: Optional[Dict[str, Any]], max_tokens: int) -> Dict[str, Any]:
         kwargs: Dict[str, Any] = dict(model=self.model, messages=messages, keep_alive="2h",
-                                      options={"temperature": 0, "num_predict": max_tokens, "num_ctx": 4096})
+                                      options={"temperature": 0, "num_predict": max_tokens, "num_ctx": NUM_CTX})
         if schema is not None:
             kwargs["format"] = schema
         try:
@@ -94,7 +97,7 @@ class LocalLLM:
         closing the generator closes the HTTP stream and Ollama stops generating."""
         kwargs: Dict[str, Any] = dict(model=self.model, messages=messages, keep_alive="2h", stream=True,
                                       options={"temperature": temperature, "num_predict": max_tokens,
-                                               "num_ctx": 4096})
+                                               "num_ctx": NUM_CTX})
         try:
             it = self.stream_client.chat(think=False, **kwargs)
         except TypeError:
@@ -105,8 +108,48 @@ class LocalLLM:
             if text:
                 yield text
 
+    def stream_tools(self, messages: List[Dict[str, Any]], tools: List[Dict[str, Any]], max_tokens: int = 220,
+                     temperature: float = 0.3):
+        """Like stream(), but the model may also call tools (the assistant as an agent). Yields
+        ("text", piece) while it talks and ("tool", name, arguments) for each tool call."""
+        kwargs: Dict[str, Any] = dict(model=self.model, messages=messages, tools=tools, keep_alive="2h",
+                                      stream=True, options={"temperature": temperature, "num_predict": max_tokens,
+                                                            "num_ctx": NUM_CTX})
+        try:
+            it = self.stream_client.chat(think=False, **kwargs)
+        except TypeError:
+            it = self.stream_client.chat(**kwargs)
+        for part in it:
+            msg = part["message"] if isinstance(part, dict) else part.message
+            text = msg["content"] if isinstance(msg, dict) else msg.content
+            if text:
+                yield ("text", text)
+            calls = (msg.get("tool_calls") if isinstance(msg, dict) else getattr(msg, "tool_calls", None)) or []
+            for c in calls:
+                fn = c["function"] if isinstance(c, dict) else c.function
+                name = fn["name"] if isinstance(fn, dict) else fn.name
+                args = fn["arguments"] if isinstance(fn, dict) else fn.arguments
+                yield ("tool", str(name), tool_args(args))
+
     def warmup(self) -> LLMResult:
         return self.call([{"role": "user", "content": "Reply with the word ready."}], None, 5, timeout_s=60)
+
+
+def tool_args(args: Any) -> Dict[str, Any]:
+    """A tool call's arguments as a dict, whatever the model sent: a dict, a JSON string, or junk
+    (a small model can write broken JSON; that must become an empty call, not a crashed answer)."""
+    if isinstance(args, dict):
+        return dict(args)
+    if isinstance(args, (str, bytes)):
+        try:
+            data = json.loads(args or "{}")
+        except (TypeError, ValueError):
+            return {}
+        return dict(data) if isinstance(data, dict) else {}
+    try:
+        return dict(args or {})
+    except (TypeError, ValueError):
+        return {}
 
 
 def interpret_schema(commands: Sequence[str], target_ids: Sequence[str],

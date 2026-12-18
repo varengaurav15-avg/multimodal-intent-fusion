@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef } from "react";
-import { useStore } from "../lib/store";
+import { send, useStore } from "../lib/store";
 import { partName } from "../lib/names";
 import { labelPositions } from "../scene/labels";
 
@@ -13,6 +13,8 @@ export function Callouts() {
   const faults = useStore((s) => s.work?.faults ?? EMPTY_ARR);
   const selected = useStore((s) => s.work?.selected ?? null);
   const status = useStore((s) => s.work?.status ?? EMPTY_OBJ);
+  const locked = useStore((s) => s.live?.lock?.part ?? null);
+  const step = useStore((s) => s.work?.current_step ?? null);
   const show = useStore((s) => s.ui.labels && s.ui.screen === "main");
   const items = useMemo(() => {
     const out: { id: string; title: string; sub: string; tone: string }[] = [];
@@ -23,8 +25,11 @@ export function Callouts() {
     if (selected && !out.some((o) => o.id === selected)) {
       out.push({ id: selected, title: partName(selected), sub: (status[selected] ?? "ok").replace("_", " "), tone: "accent" });
     }
+    if (locked && !out.some((o) => o.id === locked)) {
+      out.push({ id: locked, title: partName(locked), sub: "Locked · gestures act here", tone: "lock" });
+    }
     return out;
-  }, [faults, selected, status]);
+  }, [faults, selected, status, locked]);
   const refs = useRef(new Map<string, HTMLDivElement>());
 
   useEffect(() => {
@@ -54,13 +59,14 @@ export function Callouts() {
   return (
     <div className="callouts">
       {items.map((it) => (
-        <div key={it.id} className={`callout tone-${it.tone} ${it.id === selected ? "sel" : ""}`}
+        <div key={it.id} className={`callout tone-${it.tone} ${it.id === selected ? "sel" : ""} ${it.id === locked ? "locked" : ""}`}
           ref={(el) => { if (el) refs.current.set(it.id, el); else refs.current.delete(it.id); }}>
           <span className="callout-dot" />
           <svg className="callout-line" width="64" height="44"><path d="M0 44 L28 8 L64 8" /></svg>
           <div className="callout-tag glass">
             <div className="callout-title">{it.title}</div>
             <div className="callout-sub">{it.sub}</div>
+            {it.id === selected && <ActionChips part={it.id} next={step?.part === it.id ? step.command : null} />}
           </div>
         </div>
       ))}
@@ -68,7 +74,36 @@ export function Callouts() {
   );
 }
 
+/* Actions for the selected part: tap, pinch on one, or just say it. The one the procedure expects
+   next is highlighted. */
+const ACTIONS: { cmd: string; label: string }[] = [
+  { cmd: "remove", label: "Remove" }, { cmd: "replace", label: "Replace" },
+  { cmd: "tighten", label: "Tighten" }, { cmd: "mark", label: "Mark" },
+];
+
+function ActionChips({ part, next }: { part: string; next: string | null }) {
+  return (
+    <div className="action-chips">
+      {ACTIONS.map((a) => (
+        <button key={a.cmd} className={`action-chip ${a.cmd === next ? "next" : ""}`} data-hand-tap={a.label}
+          onClick={() => send({ type: "command", command: a.cmd, target: part })}>{a.label}</button>
+      ))}
+    </div>
+  );
+}
+
 /* ------------------------------------------------------------------ hand cursor + gaze reticle */
+const DWELL_R = 19;
+const DWELL_LEN = 2 * Math.PI * DWELL_R;
+
+function DwellRing() {
+  return (
+    <svg className="dwell" width="48" height="48" viewBox="-24 -24 48 48">
+      <circle r={DWELL_R} strokeDasharray={DWELL_LEN} strokeDashoffset={DWELL_LEN} />
+    </svg>
+  );
+}
+
 export function Pointers() {
   const hand = useRef<HTMLDivElement>(null);
   const hand2 = useRef<HTMLDivElement>(null);
@@ -90,6 +125,21 @@ export function Pointers() {
         s[1] += (h.cursor[1] - s[1]) * 0.45;
         el.style.opacity = h.pointing ? "1" : "0.45";
         el.classList.toggle("pointing", h.pointing);
+        // point-to-lock: the ring fills while the finger rests on a part (primary hand only)
+        const ring = el.querySelector<SVGCircleElement>(".dwell circle");
+        if (ring) {
+          const p = i === 0 && h.pointing ? live?.lock?.progress ?? 0 : 0;
+          ring.style.strokeDashoffset = String(DWELL_LEN * (1 - p));
+          el.classList.toggle("dwelling", p > 0.02);
+        }
+        const tagEl = el.querySelector<HTMLElement>(".cursor-tag");
+        if (tagEl) {
+          const gt = i === 0 ? useStore.getState().gestureTag : null;
+          const show = gt !== null && performance.now() - gt.t < 1500;
+          if (show && tagEl.textContent !== gt.text) tagEl.textContent = gt.text;
+          tagEl.classList.toggle("show", show);
+          el.classList.toggle("tapped", show && Boolean(gt?.tap) && performance.now() - gt.t < 300);
+        }
         el.style.transform = `translate3d(${s[0] * W}px, ${s[1] * H}px, 0)`;
       });
       const g = gaze.current;
@@ -112,8 +162,25 @@ export function Pointers() {
   return (
     <div className="pointers">
       <div ref={gaze} className="gaze-reticle" />
-      <div ref={hand} className="hand-cursor"><i /></div>
-      <div ref={hand2} className="hand-cursor"><i /></div>
+      <div ref={hand} className="hand-cursor"><i /><DwellRing /><span className="cursor-tag" /></div>
+      <div ref={hand2} className="hand-cursor"><i /><DwellRing /></div>
+    </div>
+  );
+}
+
+/* Two open hands hold the engine: a chip at the top while it is held (and a filling bar while the
+   hands hold still before it grabs), so the user knows why the view moves and how to let go. */
+export function GrabChip() {
+  const grab = useStore((s) => s.live?.grab);
+  const active = Boolean(grab?.active);
+  const arming = grab?.arming ?? 0;
+  if (!active && arming < 0.15) return null;
+  return (
+    <div className={`glass grab-chip${active ? " on" : ""}`} role="status">
+      <span className="grab-title">{active ? "Holding the engine" : "Hold still to grab the engine"}</span>
+      {active
+        ? <span className="grab-help">Pull apart to zoom in · move to turn · drop a hand to let go</span>
+        : <span className="grab-bar"><span style={{ width: `${Math.round(arming * 100)}%` }} /></span>}
     </div>
   );
 }

@@ -22,14 +22,24 @@ imported below. Read it before starting any task.
 
 ## Commands (Windows, from the repo root)
 ```
-.venv\Scripts\python -m pytest -q tests                  # all tests (130)
+.venv\Scripts\python -m pytest -q tests                  # all tests (329)
 .venv\Scripts\python -m canvas_app.core.db                # what's in data/app.db (SQLite)
 .venv\Scripts\python -m canvas_app.learning.benchmark     # ONNX parity + CPU latency of the 4 models
 .venv\Scripts\python -m canvas_app.server.app             # live system on http://127.0.0.1:8765
-    flags: --no-llm --no-speech --no-whisper --no-faceid --whisper-model distil-large-v3 --gesture-model cnn
+    flags: --no-llm --no-speech --no-whisper --no-faceid --whisper-model distil-large-v3 --gesture-model cnn --always-listening --fresh-job --no-cloud --no-learning
+.venv\Scripts\python -m canvas_app.selflearn.nightly [--dry-run] [--force]  # nightly self-learning (scheduled 3 am: tools\install_nightly.bat)
+.venv\Scripts\python -m tools.check_web                 # Nova's weather / news / web search
+.venv\Scripts\python -m canvas_app.learning.import_videos --src data\videos   # friends' gesture videos -> clips (+ stranger test)
 .venv\Scripts\python -m canvas_app.learning.pretrain_hagrid --ann data\hagrid\annotations --model all
 .venv\Scripts\python -m canvas_app.learning.pretrain_jester --model all
 .venv\Scripts\python -m canvas_app.learning.train --model all [--init models\pretrained\{model}_jester.pt] [--extra data\clips_jester\train] [--final] [--tag _x]
+.venv\Scripts\python -m canvas_app.learning.hagrid_clips                 # HaGRID photos -> held-pose clips (data\clips_hagrid)
+.venv\Scripts\python -m canvas_app.learning.jester_extract --set more    # Jester wave + loop (data\clips_jester_more)
+.venv\Scripts\python -m canvas_app.learning.ipn_import                   # IPN Hand videos -> clips (data\clips_ipn\{train,test})
+.venv\Scripts\python -m canvas_app.learning.stranger_eval models\gesture --clips data\clips_ipn\test data\clips_jester\val --pick-tau   # test on strangers
+.venv\Scripts\python -m canvas_app.learning.ensemble models\candidates\a_s0 models\candidates\a_s1 --out models\candidates\a_ens   # seed ensemble
+.venv\Scripts\python -m canvas_app.learning.train_open_hand       # two-hand grab: open-hand detector (HaGRIDv2)
+.venv\Scripts\python -m canvas_app.evaluation.grab_false_starts    # grab: accidental starts on IPN strangers
 .venv\Scripts\python -m canvas_app.learning.train_intent --model cnn
 .venv\Scripts\python -m canvas_app.learning.train_weights
 .venv\Scripts\python -m canvas_app.evaluation.trials_eval        # trial results + baselines -> results/trials
@@ -46,7 +56,8 @@ Ollama must be running (`ollama list` should show qwen3.5:4b).
 - `canvas_app/fusion/engine.py`: the scoring equation and decision rules; `fusion/evidence.py`: inputs → probabilities
 - `canvas_app/gating/gates.py`: G_toggle and I_intent
 - `canvas_app/speech/`: audio/VAD, Whisper, Vosk, LLM, understanding, service
-- `canvas_app/assistant/`: "Nova": open conversation grounded in the live job (chat.py) + speaking up on its own (proactive.py)
+- `canvas_app/assistant/`: "Nova": agent grounded in the live job (chat.py), its tools (tools.py), weather/news/web search (web.py), quick weather/news answers without the model (quick.py) + speaking up on its own (proactive.py)
+- `canvas_app/selflearn/`: learning from use: Nova's memory, misheard words, outcomes + gesture clips, nightly retrain (only if better)
 - `canvas_app/security/face_id.py`, `canvas_app/core/profiles.py`: Face ID, liveness, profiles
 - `canvas_app/maintenance/scenario.py`: TF-1 parts, commands, faults, procedures, work order, report
 - `canvas_app/perception/`: hands, face, gaze (pursuit calibration), canned gestures + wave detector
@@ -61,8 +72,10 @@ Ollama must be running (`ollama list` should show qwen3.5:4b).
 1. ~~Re-run tests + benchmark~~ and ~~first live run~~: done 9 Dec (see HANDOFF section 6). Laptop must be
    plugged in. Still untried with a person at the camera: Face ID + liveness, gaze calibration, spoken commands.
 2. ~~LLM latency~~ and ~~pre-training~~ done: keyword fast path + qwen3.5:4b (99%, 0% dangerous on the speech benchmark).
-3. Front end: built 10 Dec in `web/` (`npm run build` -> served at http://127.0.0.1:8765). Pending: the new
-   scoring equation from Varun -> `fusion/engine.py` + `web/src/ui/EquationPanel.tsx`; live test with speech on.
+3. Front end: built 10 Dec in `web/` (`npm run build` -> served at http://127.0.0.1:8765). New scoring
+   equation (risk tiers, time-weighted w̃, signal gate) done 10 Dec evening. Pending: live test with speech on;
+   gesture UX (pinch to select, wave only switches on, on-screen guide): proposed, waiting for Varun.
 4. Recording sessions → `train_all` → `active.json` → intent gate.
-5. Conflict trials → weight network → run the evaluation scripts → results into the report.
+5. Conflict trials (how: `docs/TRIALS_GUIDE.md`, ≥ 3 people) → weight network → run the evaluation
+   scripts → results into the report. This is what Objective 3 (vs rule-based baselines) still needs.
 6. Rehearsal with a stranger; freeze on 11 Dec.

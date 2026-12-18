@@ -83,3 +83,37 @@ def test_runner_with_simulated_participant(tmp_path, monkeypatch):
     assert s["by_condition"]["conflict"]["wrong"] == 0.0, s["by_condition"]["conflict"]
     assert (tr.out_dir / "trials.jsonl").is_file() and (tr.out_dir / "summary.json").is_file()
     assert rt.mode == "demo" and rt.target_override is None
+
+
+def test_trial_speech_needs_no_wake_word_and_never_reaches_the_agent(tmp_path, monkeypatch):
+    """13 Dec: test mode still enforced "Hey Nova", so every voice trial ("mark target 4") would have been
+    dropped as not called, and other speech went to the agent instead of the scored fusion."""
+    import time as _t
+    import canvas_app.core.profiles as profiles
+    monkeypatch.setattr(profiles, "PROFILE_DIR", tmp_path / "profiles")
+    rt = Runtime(RuntimeOptions(camera=False, speech=False, log=False))
+    assert rt.opts.wake_word
+    now = _t.perf_counter()
+    assert not rt.speech_open(now)                 # demo scene: only after "Hey Nova"
+    rt.mode = "test"
+    assert rt.speech_open(now)                     # trials: plain commands count
+    from canvas_app.speech.understanding import SpeechInterpretation
+    asked = []
+    rt.assistant.ask = lambda *a, **k: asked.append(a)
+    rt._on_speech(SpeechInterpretation(text="mark target 4 then mark target 5", intent="command",
+                                       command_probs={"mark": 1.0}, source="test"), now)
+    assert asked == []                             # scored by the fusion, not handed to the agent
+    rt.mode = "demo"
+
+
+def test_a_session_switches_the_system_on(tmp_path, monkeypatch):
+    import canvas_app.core.profiles as profiles
+    monkeypatch.setattr(profiles, "PROFILE_DIR", tmp_path / "profiles")
+    monkeypatch.setattr(runner_mod, "PROJECT_ROOT", tmp_path)
+    rt = Runtime(RuntimeOptions(camera=False, speech=False, log=False))
+    rt.toggle.set(False)
+    tr = TrialRunner(rt, TrialConfig(conditions=["voice_named"], spacings=[0.26], noise=["quiet"], reps=1,
+                                     play_noise=False))
+    tr.start()
+    tr.stop()
+    assert rt.toggle.on

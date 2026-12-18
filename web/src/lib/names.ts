@@ -36,11 +36,18 @@ export const GESTURE_NAMES: Record<string, string> = {
   swipe_left: "Swipe left", fist: "Fist", wave: "Wave", none: "None", thumbs_up: "Thumbs up", thumbs_down: "Thumbs down",
 };
 
+/** Short names shown next to the cursor and in the gesture guide (pinch_drag is used as a tap). */
+export const GESTURE_TAG_NAME: Record<string, string> = {
+  pinch_drag: "Pinch", swipe_down: "Swipe down", peace: "Peace", loop: "Loop", swipe_left: "Swipe left",
+  fist: "Fist", wave: "Wave", thumbs_up: "Thumbs up", thumbs_down: "Thumbs down",
+};
+
 export const PREFLIGHT_LABEL: Record<string, string> = {
   camera: "Camera", hands: "Hand tracking", face: "Face tracking", gesture_model: "Gesture model",
   canned_gestures: "Quick gestures", face_id: "Face ID", speech: "Speech", whisper: "Whisper",
   vosk: "Offline speech", llm: "Language model", microphone: "Microphone", engine: "Fusion engine",
   weights: "Input weights", intent_gate: "Intent gate", power: "Power", assistant: "Assistant",
+  assistant_brain: "Nova's brain", learning: "Learning from use",
   live_captions: "“Hey Nova” + live captions",
 };
 

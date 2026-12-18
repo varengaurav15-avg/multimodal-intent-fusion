@@ -74,7 +74,7 @@ function Body({ p }: { p: PendingView }) {
       {p.kind === "clarify" && (
         <div className="pending-options">
           {p.options.slice(0, 2).map((o, i) => (
-            <button key={i} className="opt" onClick={() => resolve("choose", i)}>
+            <button key={i} className="opt" data-hand-tap={`option ${i + 1}`} onClick={() => resolve("choose", i)}>
               <span className="opt-n mono">{i + 1}</span>
               <span>{phrase(o.command, o.target, o.target_name)}</span>
             </button>
@@ -84,9 +84,9 @@ function Body({ p }: { p: PendingView }) {
       <div className="pending-foot">
         <span className="tiny">{hint}</span>
         <div className="pending-btns">
-          <button className="btn ghost" onClick={() => resolve("cancel")}><X size={15} /> {p.kind === "suggest" ? "Not now" : "Cancel"}</button>
+          <button className="btn ghost" data-hand-tap="no" onClick={() => resolve("cancel")}><X size={15} /> {p.kind === "suggest" ? "Not now" : "Cancel"}</button>
           {(p.kind === "confirm" || p.kind === "suggest") && (
-            <button className="btn primary" onClick={() => resolve("confirm")}>
+            <button className="btn primary" data-hand-tap="yes" onClick={() => resolve("confirm")}>
               {p.kind === "confirm" ? <Check size={15} /> : <ThumbsUp size={15} />} Yes
             </button>
           )}

@@ -8,8 +8,9 @@ import { ToolCrib } from "./ui/ToolCrib";
 import { CameraPip } from "./ui/CameraPip";
 import { Nova } from "./ui/Nova";
 import { PendingSheet } from "./ui/PendingSheet";
-import { Callouts, Pointers } from "./ui/Overlays";
+import { Callouts, GrabChip, Pointers } from "./ui/Overlays";
 import { ViewDock } from "./ui/ViewDock";
+import { GestureGuide } from "./ui/GestureGuide";
 import { CalibrationScreen, FaceIdScreen, StartScreen } from "./ui/Screens";
 import { GestureTutorial, NewFaceSheet, RecordScreen } from "./ui/Onboarding";
 import { TestCanvas } from "./ui/TestCanvas";
@@ -45,12 +46,14 @@ export function App() {
               <CameraPip />
             </motion.aside>
             <ViewDock />
+            <GestureGuide />
             <PendingSheet />
             <Nova />
           </motion.div>
         )}
       </AnimatePresence>
       {hudVisible && <Pointers />}
+      {hudVisible && <GrabChip />}
 
       <AnimatePresence mode="wait">
         {screen === "start" && <StartScreen key="start" />}

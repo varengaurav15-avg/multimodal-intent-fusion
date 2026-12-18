@@ -81,3 +81,13 @@ def test_finalize_keeps_mirrored_jester(tmp_path):
     assert not meta["flip_x"]
     z = np.load(tmp_path / "train" / "swipe_left" / "L0.npz")
     assert str(z["handedness"]) == "Left"                # mirrored input: MediaPipe label is swapped
+
+
+def test_more_set_maps_shaking_to_wave_and_turning_to_loop(tmp_path):
+    p = tmp_path / "jester-labels"
+    make_labels(p, [("1", "Shaking Hand"), ("2", "Turning Hand Clockwise"), ("3", "Swiping Left")],
+                [("4", "Turning Hand Counterclockwise"), ("5", "No gesture")])
+    sel = je.select(je.read_labels(p), which="more")
+    assert sel == {"1": ("train", "Shaking Hand", "wave"), "2": ("train", "Turning Hand Clockwise", "loop"),
+                   "4": ("val", "Turning Hand Counterclockwise", "loop")}
+    assert je.LABEL_WINDOW["wave"] > je.WINDOW_FRAMES           # wave / loop recordings are longer

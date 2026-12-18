@@ -34,6 +34,7 @@ export function Part({ id, materials, anchor = [0, 0, 0], radius, explode = [0, 
   const anchorV = useMemo(() => new THREE.Vector3(...anchor), [anchor[0], anchor[1], anchor[2]]);
   const flash = useRef({ status: "", t: -10 });
   const selected = useStore((s) => s.work?.selected === id);
+  const locked = useStore((s) => s.live?.lock?.part === id);
 
   useEffect(() => {
     if (!ref.current) return;
@@ -54,6 +55,7 @@ export function Part({ id, materials, anchor = [0, 0, 0], radius, explode = [0, 
     const exploded = Boolean(st.work?.exploded);
     const isSel = st.work?.selected === id;
     const isFocus = focusRef.id === id;
+    const isLock = st.live?.lock?.part === id;
     const t = state.clock.elapsedTime;
     if (status !== flash.current.status) {
       if (flash.current.status) flash.current.t = t;      // status changed: flash once
@@ -76,6 +78,7 @@ export function Part({ id, materials, anchor = [0, 0, 0], radius, explode = [0, 
       intensity = 0.55 + 0.45 * (0.5 + 0.5 * Math.sin(t * 3.2));
     }
     if (isFocus && !isSel) { color = accent; intensity = Math.max(intensity, 0.35); }
+    if (isLock && !isSel) { color = status === "faulty" ? color : accent; intensity = Math.max(intensity, 0.6); }
     if (isSel) { color = status === "faulty" ? color : accent; intensity = Math.max(intensity, 0.5); }
     if (flashAmt > 0.01) {
       color = new THREE.Color(STATUS_COLOR[status] ?? "#ffffff");
@@ -108,7 +111,7 @@ export function Part({ id, materials, anchor = [0, 0, 0], radius, explode = [0, 
   return (
     <group ref={ref} position={position} rotation={rotation} onClick={onClick} onPointerOver={onOver} onPointerOut={onOut}
       userData={{ partId: id }}>
-      <Select enabled={selected}>{children}</Select>
+      <Select enabled={selected || locked}>{children}</Select>
     </group>
   );
 }

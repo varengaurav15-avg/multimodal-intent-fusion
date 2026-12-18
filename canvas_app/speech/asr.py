@@ -61,6 +61,9 @@ FILLER_HALLUCINATIONS = {
 MIN_WORD_CONF = 0.35          # live noise hallucinations scored 0.01-0.15
 MIN_FILLER_CONF = 0.6
 MAX_NO_SPEECH = 0.8
+# 12 s of speech is at most ~50 words (~70 tokens). Noise loops ("good good good ...") ran to
+# Whisper's 448-token limit and held the queue for over a second before being dropped anyway.
+MAX_NEW_TOKENS = 128
 
 
 def hallucination_reason(tr: "Transcript") -> Optional[str]:
@@ -101,11 +104,16 @@ class WhisperASR:
                 last_exc = exc
         if self.model is None:
             raise RuntimeError(f"Whisper could not start: {last_exc}")
-        self.hotwords = ""
+        self.prompt = ""
 
-    def set_vocabulary(self, words: List[str]) -> None:
-        """Domain words (part names, commands) make Whisper more likely to hear them right."""
-        self.hotwords = " ".join(sorted(set(words)))[:800]
+    def set_vocabulary(self, words: List[str], prompt: str = "") -> None:
+        """Domain context so Whisper hears part names right.
+
+        A natural sentence (``prompt``) is used as Whisper's initial prompt. A bare word list is
+        only a fallback: fed as ``hotwords`` it measured 47-107% word errors on quiet speech
+        (Whisper treats it as text to continue), so it is joined into a sentence instead.
+        """
+        self.prompt = prompt.strip() or ("Words you may hear: " + ", ".join(sorted(set(words)))[:400] + ".")
 
     def warmup(self) -> None:
         self.transcribe(np.zeros(16000, np.float32), 0.0)
@@ -115,7 +123,8 @@ class WhisperASR:
         segments, _info = self.model.transcribe(
             audio, language=self.language, beam_size=1, word_timestamps=True,
             condition_on_previous_text=False, vad_filter=False, temperature=0.0,
-            hotwords=self.hotwords or None, without_timestamps=False)
+            initial_prompt=self.prompt or None, without_timestamps=False,
+            max_new_tokens=MAX_NEW_TOKENS)
         words: List[Word] = []
         texts: List[str] = []
         no_speech = 0.0

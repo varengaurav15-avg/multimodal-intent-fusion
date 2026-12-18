@@ -52,6 +52,69 @@ def test_augment_never_mirrors():
         assert np.all(out[..., 4] == 1)     # handedness untouched
 
 
+def _turn_deg(path):
+    v = np.diff(path, axis=0)
+    v = v[np.linalg.norm(v, axis=1) > 1e-6]
+    a = np.arctan2(v[:, 1], v[:, 0])
+    return abs(np.angle(np.exp(1j * np.diff(a))).sum()) * 180 / np.pi
+
+
+def test_wander_moves_pose_gestures_only_and_never_draws_a_circle():
+    rng = np.random.default_rng(0)
+    for _ in range(300):
+        p = A.wander_path(32, rng)
+        assert np.linalg.norm(p[-1] - p[0]) <= A.WANDER_MAX + 1e-3
+        assert _turn_deg(p) < 180          # a loop would turn ~360
+    clip = np.zeros((32, 21, 5), np.float32)
+    moved = lambda label: any(np.abs(A.augment(clip, rng, label)[..., 2:4]).max() > 0.5 for _ in range(40))
+    assert moved("point") and moved(ALL_CLASSES.index("fist"))
+    assert not moved("swipe_left") and not moved("loop") and not moved("none")
+
+
+def test_finger_lengths_keep_wrist_and_path_consistent():
+    rng = np.random.default_rng(1)
+    clip = rng.normal(0, 1, (32, 21, 5)).astype(np.float32)
+    clip[:, 0, 0:2] = 0.0                                   # shape: wrist at the origin
+    clip[..., 2:4] = clip[..., 0:2] + np.linspace(0, 2, 32)[:, None, None]
+    out = A.finger_lengths(clip, rng)
+    assert np.allclose(out[:, 0], clip[:, 0])               # wrist untouched
+    assert np.allclose(out[..., 2:4] - out[..., 0:2], clip[..., 2:4] - clip[..., 0:2], atol=1e-5)
+    assert not np.allclose(out[:, 8, 0:2], clip[:, 8, 0:2])
+
+
+def test_ensemble_onnx_averages_member_probabilities(tmp_path):
+    import onnxruntime as ort
+    from canvas_app.learning.ensemble import build
+    torch.manual_seed(0)
+    members, temps = [], [1.3, 0.8]
+    for i, t in enumerate(temps):
+        m = build_model("cnn", len(ALL_CLASSES)).eval()
+        d = tmp_path / f"m{i}"
+        d.mkdir()
+        torch.save(m.state_dict(), d / "cnn.pt")
+        (d / "cnn.json").write_text(json.dumps({"model": "cnn", "classes": ALL_CLASSES, "temperature": t,
+                                                "tau": 0.9 + i * 0.05}))
+        members.append((m, t, d))
+    meta = build([d for _, _, d in members], tmp_path / "ens")
+    assert meta["temperature"] == 1.0 and abs(meta["tau"] - 0.925) < 1e-6
+    x = torch.randn(3, 32, 21, 5)
+    with torch.no_grad():
+        want = torch.stack([torch.softmax(m(x) / t, 1) for m, t, _ in members]).mean(0).numpy()
+    sess = ort.InferenceSession(str(tmp_path / "ens" / "ensemble.onnx"), providers=["CPUExecutionProvider"])
+    logits, emb = sess.run(None, {"x": x.numpy()})
+    assert np.allclose(np.exp(logits), want, atol=1e-5)
+    assert np.allclose(np.linalg.norm(emb, axis=1), 1.0, atol=1e-5)
+    # thresholds chosen on strangers are written into the ensemble's own json and read back live
+    from canvas_app.learning.recognizer import GestureRecognizer
+    from canvas_app.learning.stranger_eval import apply_thresholds, model_name
+    (tmp_path / "ens" / "active.json").write_text(json.dumps({"name": "ensemble"}))
+    assert model_name(tmp_path / "ens") == "ensemble"
+    assert GestureRecognizer("ensemble", model_dir=tmp_path / "ens").confirm == 3      # default
+    apply_thresholds(tmp_path / "ens", 0.85, {"fist": 0.99}, confirm_frames=2)
+    rec = GestureRecognizer("ensemble", model_dir=tmp_path / "ens")
+    assert (rec.tau, rec.tau_class, rec.confirm) == (0.85, {"fist": 0.99}, 2)
+
+
 @pytest.mark.parametrize("name", sorted(MODELS))
 def test_models_forward_backward_and_static_input(name):
     m = build_model(name, len(ALL_CLASSES))

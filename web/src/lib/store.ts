@@ -1,4 +1,6 @@
 import { create } from "zustand";
+import { GESTURE_TAG_NAME, phrase, verb } from "./names";
+import { viewState } from "../scene/view";
 import type {
   AnyEvent, AssistantEvent, Catalog, DecisionEvent, LiveState, PreflightItem, WorkOrder,
 } from "./types";
@@ -16,6 +18,7 @@ export interface Bubble {
   priority?: number;
   done: boolean;
   t: number;
+  acting?: string;               // the agent is doing something: "Tighten fan case bolt 4"
 }
 
 type Listener = (ev: AnyEvent, replay: boolean) => void;
@@ -30,7 +33,12 @@ export interface Ui {
   pipBig: boolean;
   /** Face ID started from the onboarding sheet: continue into the gesture tutorial afterwards. */
   onboarding: boolean;
+  /** the on-screen gesture guide card */
+  guide: boolean;
 }
+
+/** What the hand just did, shown next to the cursor for a moment ("Loop · Inspect"). */
+export interface GestureTag { text: string; t: number; tap?: boolean }
 
 interface Store {
   connected: boolean;
@@ -44,6 +52,7 @@ interface Store {
   partial: Partial_ | null;
   /** performance.now() of the last "Hey Nova" / orb tap */
   wakeAt: number;
+  gestureTag: GestureTag | null;
   bubble: Bubble | null;
   toasts: Toast[];
   lastAction: { message: string; ok: boolean; t: number } | null;
@@ -64,11 +73,12 @@ export const useStore = create<Store>((set) => ({
   transcript: null,
   partial: null,
   wakeAt: 0,
+  gestureTag: null,
   bubble: null,
   toasts: [],
   lastAction: null,
   uiTargets: 0,
-  ui: { screen: "start", xray: false, labels: true, tts: true, ttsSpeaking: false, pipBig: false, onboarding: false },
+  ui: { screen: "start", xray: false, labels: true, tts: true, ttsSpeaking: false, pipBig: false, onboarding: false, guide: true },
   setConnected: (c) => set({ connected: c }),
   setUi: (p) => set((s) => ({ ui: { ...s.ui, ...p } })),
 }));
@@ -108,8 +118,32 @@ function handleEvent(ev: AnyEvent, replay: boolean): void {
     case "wake":
       if (!replay) useStore.setState({ wakeAt: now });
       break;
+    case "gesture": {
+      // feedback at the cursor: which gesture was read and what it does
+      const label = String(ev.label ?? "");
+      if (replay || ev.ignored || label === "point" || label === "none") break;
+      const name = GESTURE_TAG_NAME[label] ?? label;
+      const what = label === "wave" ? "" : ev.command === "tap" ? "" : ev.command ? verb(String(ev.command)) : "";
+      useStore.setState({ gestureTag: { text: what ? `${name} · ${what}` : name, t: now } });
+      break;
+    }
     case "assistant": {
       const a = ev as unknown as AssistantEvent;
+      if (a.state === "acting") {
+        // the agent is carrying something out: show it under Nova's words while it runs
+        const args = (a.args ?? {}) as Record<string, string>;
+        const label = a.tool === "do_action" ? phrase(args.command, args.part || null)
+          : a.tool === "part_info" ? `Looking up ${phrase("", args.part).trim() || "the part"}`
+          : a.tool === "add_note" ? "Adding a note" : a.tool === "set_view" ? "Changing the view"
+          : a.tool === "set_reminder" ? "Setting a reminder" : a.tool === "cancel_reminders" ? "Cancelling reminders"
+          : a.tool === "weather" ? `Checking the weather${args.place ? ` in ${args.place}` : ""}`
+          : a.tool === "news" ? (args.topic ? `Reading the news on ${args.topic}` : "Reading the news")
+          : a.tool === "web_search" ? "Searching the web"
+          : "Working";
+        useStore.setState({ bubble: { ...(s.bubble ?? { id: String(a.id), kind: a.kind, text: "", done: false, t: now }),
+                                      id: String(a.id), text: a.text, acting: label, t: now } });
+        break;
+      }
       if (a.state === "thinking" && !a.text) {
         useStore.setState({ bubble: { id: String(a.id), kind: a.kind, text: "", question: a.question, done: false, t: now } });
       } else {
@@ -120,8 +154,27 @@ function handleEvent(ev: AnyEvent, replay: boolean): void {
       }
       break;
     }
+    case "view":
+      // the assistant changed the view ("show me inside" -> X-ray on, "reset the view")
+      if (replay) break;
+      if (typeof ev.xray === "boolean") s.setUi({ xray: ev.xray });
+      if (ev.home) viewState.home();
+      if (typeof ev.zoom === "number") viewState.zoom(ev.zoom);
+      if (typeof ev.rotate === "number") viewState.rotate(ev.rotate);
+      break;
+    case "view_move":
+      // two open hands hold the engine: small zoom / turn / tilt steps, ~15 a second
+      if (replay) break;
+      if (typeof ev.zoom === "number" && ev.zoom) viewState.zoom(ev.zoom);
+      if (typeof ev.rotate === "number" && ev.rotate) viewState.rotate(ev.rotate);
+      if (typeof ev.tilt === "number" && ev.tilt) viewState.tilt(ev.tilt);
+      break;
     case "action":
       useStore.setState({ lastAction: { message: String(ev.message ?? ""), ok: Boolean(ev.ok), t: now } });
+      break;
+    case "location_request":
+      // Nova needs "here" (the weather with no city named): the browser asks the user's permission itself
+      if (!replay) askLocation();
       break;
     case "toast":
       if (!replay) pushToast(String(ev.level ?? "info"), String(ev.text ?? ""));
@@ -134,6 +187,27 @@ function handleEvent(ev: AnyEvent, replay: boolean): void {
       break;
   }
   listeners.forEach((fn) => fn(ev, replay));
+}
+
+/** Location already allowed for this page (the user said yes once): send it quietly, no prompt. */
+export async function shareLocationIfAllowed(): Promise<void> {
+  try {
+    const st = await navigator.permissions?.query({ name: "geolocation" as PermissionName });
+    if (st?.state !== "granted") return;
+    navigator.geolocation.getCurrentPosition(
+      (p) => send({ type: "location", lat: p.coords.latitude, lon: p.coords.longitude, accuracy: p.coords.accuracy }),
+      () => undefined, { timeout: 15000, maximumAge: 600000 });
+  } catch { /* no permissions API: Nova asks when needed */ }
+}
+
+function askLocation(): void {
+  if (!("geolocation" in navigator)) { send({ type: "location", denied: true }); return; }
+  pushToast("info", "Nova needs your location for the weather. Allow it in the browser's prompt.");
+  navigator.geolocation.getCurrentPosition(
+    (p) => send({ type: "location", lat: p.coords.latitude, lon: p.coords.longitude, accuracy: p.coords.accuracy }),
+    () => send({ type: "location", denied: true }),
+    { timeout: 15000, maximumAge: 600000 },
+  );
 }
 
 export function pushToast(level: string, text: string): void {
@@ -152,6 +226,7 @@ export function connect(): void {
     ws.onopen = () => {
       retry = 500;
       useStore.getState().setConnected(true);
+      void shareLocationIfAllowed();
     };
     ws.onclose = () => {
       useStore.getState().setConnected(false);

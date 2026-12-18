@@ -125,37 +125,54 @@ def replay(rec: GestureRecognizer, raw: RawClip, pad_s: float = PAD_S) -> Option
     return first
 
 
-def replay_all(rec: GestureRecognizer, raws: Sequence[RawClip],
-               batch: Optional[BatchRunner] = None) -> List[Optional[str]]:
-    """replay() over many takes. With `batch`, the model runs once over all windows (fast on a GPU).
-
-    Exact, not an approximation: which windows the recogniser evaluates depends only on the hand
-    input (buffer length, lost frames), never on the model's answers, so pass 1 can collect them
-    with a dummy model and pass 2 replays the real answers in the same order.
-    """
-    if batch is None:
-        return [replay(rec, r) for r in raws]
+def record_outputs(rec: GestureRecognizer, raws: Sequence[RawClip],
+                   batch: BatchRunner) -> Optional[Tuple[np.ndarray, np.ndarray]]:
+    """Pass 1 of replay_all: (logits, embeddings) for every window the recogniser will ask about.
+    Depends only on the hand input, so it can be reused for any tau or prototypes."""
     keep = rec.runner
     try:
         recorder = _Recorder(len(rec.classes), rec.none_idx)
         rec.runner = recorder
         protos, rec.prototypes = rec.prototypes, None
-        for r in raws:
-            replay(rec, r)
-        rec.prototypes = protos
-        if not recorder.feats:
+        try:
+            for r in raws:
+                replay(rec, r)
+        finally:
+            rec.prototypes = protos
+        return batch(np.stack(recorder.feats)) if recorder.feats else None
+    finally:
+        rec.runner = keep
+
+
+def replay_all(rec: GestureRecognizer, raws: Sequence[RawClip],
+               batch: Optional[BatchRunner] = None,
+               outputs: Optional[Tuple[np.ndarray, np.ndarray]] = None) -> List[Optional[str]]:
+    """replay() over many takes. With `batch`, the model runs once over all windows (fast on a GPU);
+    `outputs` (from record_outputs on the same takes) skips even that.
+
+    Exact, not an approximation: which windows the recogniser evaluates depends only on the hand
+    input (buffer length, lost frames), never on the model's answers, so pass 1 can collect them
+    with a dummy model and pass 2 replays the real answers in the same order.
+    """
+    if batch is None and outputs is None:
+        return [replay(rec, r) for r in raws]
+    if outputs is None:
+        outputs = record_outputs(rec, raws, batch)
+        if outputs is None:
             return [None] * len(raws)
-        logits, embs = batch(np.stack(recorder.feats))
-        rec.runner = _Player(logits, embs)
+    keep = rec.runner
+    try:
+        rec.runner = _Player(*outputs)
         return [replay(rec, r) for r in raws]
     finally:
         rec.runner = keep
 
 
-def live_metrics(rec: GestureRecognizer, raws: Sequence[RawClip], batch: Optional[BatchRunner] = None) -> Dict:
+def live_metrics(rec: GestureRecognizer, raws: Sequence[RawClip], batch: Optional[BatchRunner] = None,
+                 outputs: Optional[Tuple[np.ndarray, np.ndarray]] = None) -> Dict:
     hit = wrong = miss = n_g = fired_none = n_none = 0
     per: Dict[str, List[int]] = defaultdict(lambda: [0, 0])
-    for raw, got in zip(raws, replay_all(rec, raws, batch)):
+    for raw, got in zip(raws, replay_all(rec, raws, batch, outputs)):
         if raw.label == NON_COMMAND:
             n_none += 1
             fired_none += got is not None

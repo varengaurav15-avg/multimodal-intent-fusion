@@ -75,7 +75,7 @@ def count(decisions: List[Dict[str, Any]], learned: Optional[IntentGate] = None)
         if learned is not None:
             gate_values.append(("learned_gate", learned(feats).value))
         for v, i in gate_values:
-            kinds[v] = engine.decide(ev, tg, g, i, True).kind
+            kinds[v] = engine.decide(ev, tg, g, i, True, t_ref=0.0).kind
         for v, k in kinds.items():
             if k in ACTIVATE:
                 out[v]["activations"] += 1

@@ -36,3 +36,15 @@ def test_rest_and_websocket(tmp_path, monkeypatch):
 
         rep = c.get("/api/report").json()
         assert rep["actions"] and rep["actions"][0]["command"] == "inspect"
+
+
+def test_setup_screen_reset_forgets_the_last_visitor(tmp_path, monkeypatch):
+    import canvas_app.core.profiles as profiles
+    monkeypatch.setattr(profiles, "PROFILE_DIR", tmp_path / "profiles")
+    app = create_app(RuntimeOptions(camera=False, speech=False, log=False))
+    rt = app.state.rt
+    with TestClient(app) as c:
+        rt.set_reminder(10, "call the shift lead", time.perf_counter())
+        rt._last_part = ("blade_7", time.perf_counter())
+        assert c.post("/api/workorder/reset", json={}).json()["ok"]
+        assert rt._reminders == [] and rt._last_part[0] is None

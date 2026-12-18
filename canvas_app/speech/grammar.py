@@ -17,6 +17,11 @@ from canvas_app.speech.asr import Transcript, Word
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
+# ONE lock for every Vosk/Kaldi call in the process (this recogniser and the live captions in
+# live.py). Two recognisers decoding at the same time crashed the whole server with a Windows access
+# violation inside AcceptWaveform (11 Dec, twice; faulthandler trace in server_log.txt).
+VOSK_LOCK = threading.RLock()
+
 
 class GrammarRecognizer:
     def __init__(self, vocabulary: List[str], model_dir: Optional[Path] = None) -> None:
@@ -31,14 +36,13 @@ class GrammarRecognizer:
         self._model = Model(str(path))
         self._Kaldi = KaldiRecognizer
         self.vocabulary = sorted({w.lower() for w in vocabulary if w and " " not in w})
-        self._lock = threading.Lock()
 
     def recognise(self, audio: np.ndarray, t_start: float) -> Transcript:
         """Recognise one whole utterance (float32, 16 kHz)."""
-        rec = self._Kaldi(self._model, 16000, json.dumps(self.vocabulary + ["[unk]"]))
-        rec.SetWords(True)
         pcm = (np.clip(audio, -1, 1) * 32767).astype(np.int16).tobytes()
-        with self._lock:
+        with VOSK_LOCK:
+            rec = self._Kaldi(self._model, 16000, json.dumps(self.vocabulary + ["[unk]"]))
+            rec.SetWords(True)
             rec.AcceptWaveform(pcm)
             res = json.loads(rec.FinalResult())
         words = [Word(w["word"], t_start + float(w["start"]), t_start + float(w["end"]), float(w.get("conf", 1.0)))

@@ -5,7 +5,9 @@
 
 Ranking = mean live_score over held-out people (live_eval.py: live recall minus twice the wrong
 commands and false fires), i.e. how it behaves for a stranger in the real loop, not whole-clip
-accuracy. Ties go to fewer wrong commands, then to the faster model.
+accuracy. Each recipe is scored at its best confidence floor (train.TAU_FLOORS, chosen on the
+held-out people), and the final model uses that floor. Ties go to fewer wrong commands, then to the
+faster model.
 """
 from __future__ import annotations
 
@@ -27,7 +29,9 @@ def ranking(results_dir: Path = RESULTS) -> List[Dict]:
         m = r.get("mean", {})
         if "live_score" not in m or "recipe" not in r:
             continue                                   # old result without live scoring
+        m = dict(m) | (r.get("at_tau_floor") or {})     # scored at the best confidence floor, if swept
         rows.append({"file": f.name, "model": r["model"], "recipe": r["recipe"],
+                     "tau_floor": r.get("tau_floor", 0.0),
                      "live_score": m["live_score"], "live_recall": m.get("live_recall"),
                      "live_wrong": m.get("live_wrong", 0.0), "live_false_fire": m.get("live_false_fire"),
                      "personal_live_recall": m.get("personal_live_recall"), "accuracy": m.get("accuracy")})
@@ -42,9 +46,14 @@ def final_args(best: Dict) -> List[str]:
     if rec.get("init"):
         args += ["--init", rec["init"]]
     if rec.get("extra"):
-        args += ["--extra", rec["extra"], "--extra-cap", str(rec.get("extra_cap", 1500))]
+        extra = rec["extra"] if isinstance(rec["extra"], list) else [rec["extra"]]
+        args += ["--extra", *extra, "--extra-cap", str(rec.get("extra_cap", 1500))]
     if not rec.get("crops", True):
         args.append("--no-crops")
+    if rec.get("aug_basic"):
+        args.append("--aug-basic")
+    if best.get("tau_floor"):
+        args += ["--tau-floor", f"{best['tau_floor']:.2f}"]
     return args
 
 
@@ -62,10 +71,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     if not rows:
         print("No LOPO results with live scores yet: run tools\\train_all.bat first.")
         return 1
-    print(f"{'rank':<5}{'model + recipe':<28}{'live score':>11}{'live rec.':>11}{'live wrong':>11}"
+    print(f"{'rank':<5}{'model + recipe':<28}{'floor':>6}{'live score':>11}{'live rec.':>11}{'live wrong':>11}"
           f"{'false fire':>11}{'setup rec.':>11}")
     for i, r in enumerate(rows, 1):
-        print(f"{i:<5}{r['model'] + r['recipe'].get('tag', ''):<28}{_fmt(r['live_score']):>11}"
+        print(f"{i:<5}{r['model'] + r['recipe'].get('tag', ''):<28}{r['tau_floor']:>6.2f}{_fmt(r['live_score']):>11}"
               f"{_fmt(r['live_recall']):>11}{_fmt(r['live_wrong']):>11}{_fmt(r['live_false_fire']):>11}"
               f"{_fmt(r['personal_live_recall']):>11}")
     best = rows[0]

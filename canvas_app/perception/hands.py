@@ -108,6 +108,25 @@ def compute_pointing_ray(points: np.ndarray, frame_w: int, frame_h: int) -> Poin
     return PointingRay(origin=(float(tip[0]), float(tip[1])), direction=direction)
 
 
+ACTIVE_SWITCH_S = 0.25      # the other hand must be clearly more active this long to take the cursor
+ACTIVE_MARGIN = 0.06        # ... by this much (image heights; pointing counts as 0.12 higher)
+
+
+def is_pointing(lm: np.ndarray) -> bool:
+    """Index finger extended, middle/ring/pinky curled (distances from the wrist)."""
+    w = lm[0, :2]
+    d = lambda i: float(np.linalg.norm(lm[i, :2] - w))  # noqa: E731
+    index_out = d(8) > d(6) * 1.15
+    others_in = sum(d(tip) < d(pip) * 1.05 for tip, pip in ((12, 10), (16, 14), (20, 18))) >= 2
+    return index_out and others_in
+
+
+def hand_activity(state: "HandState") -> float:
+    """Higher = more likely the hand in use: raised (small wrist y) and pointing."""
+    lm = state.landmarks
+    return -float(lm[0, 1]) + (0.12 if is_pointing(lm) else 0.0)
+
+
 class HandTracker:
     """Tracks both hands with the MediaPipe Hand Landmarker and returns a list of HandState.
 
@@ -116,9 +135,12 @@ class HandTracker:
     frames_mirrored=True (config default) the labels are flipped back here. Result: the
     "Right" hand is always the user's own right hand.
 
-    Each hand has its own cursor filter. The returned list is ordered with the primary hand
-    first: the dominant hand (config.dominant_hand) when both are visible, otherwise
-    whichever hand is visible.
+    Each hand has its own cursor filter and its own active region (shifted toward its own side of the
+    body, config.cursor_hand_shift). The returned list is ordered with the primary hand first: the
+    ACTIVE hand, i.e. the one raised higher or pointing (see order_active); the dominant hand
+    (config.dominant_hand) only breaks ties. 12 Dec log: with a fixed dominant right hand the cursor
+    followed the user's resting right hand (wrist at 75% of the frame height) while the raised left
+    hand pointed and drew the gestures.
 
     After every process() call:
       self.timings   milliseconds spent in 'prep', 'mediapipe' and 'post'
@@ -156,7 +178,13 @@ class HandTracker:
         )
         self._landmarker = mp.tasks.vision.HandLandmarker.create_from_options(options)
         self._last_ts_ms = -1
-        self.cursors: Dict[str, CursorMapper] = {hand: CursorMapper() for hand in HANDS}
+        shift = cfg.cursor_hand_shift
+        x0, y0, x1, y1 = cfg.cursor_region
+        self.cursors: Dict[str, CursorMapper] = {
+            hand: CursorMapper(region=(x0 + d, y0, x1 + d, y1))
+            for hand, d in (("left", -shift), ("right", shift))}
+        self._active: Optional[str] = None
+        self._switch_since: Optional[float] = None
         self.timings: Dict[str, float] = {"prep": 0.0, "mediapipe": 0.0, "post": 0.0}
         self.primary: Optional[HandState] = None
 
@@ -217,7 +245,9 @@ class HandTracker:
         states: List[HandState] = []
         for points, label, score in self.assign_labels(detections):
             ray = compute_pointing_ray(points, w, h)  # original frame size: same aspect as the copy
-            cursor = self.cursors[label].update(ray.origin[0], ray.origin[1], timestamp)
+            # knuckle, not fingertip: changing hand shape must not move the cursor
+            anchor = points[INDEX_MCP]
+            cursor = self.cursors[label].update(float(anchor[0]), float(anchor[1]), timestamp)
             states.append(HandState(landmarks=points, handedness=label.capitalize(), score=score,
                                     ray=ray, cursor=cursor))
 
@@ -226,13 +256,34 @@ class HandTracker:
             if hand not in seen:
                 mapper.reset()
 
-        states.sort(key=lambda state: state.handedness.lower() != self.dominant)
+        states = self.order_active(states, timestamp)
         self.primary = states[0] if states else None
         t3 = time.perf_counter()
 
         self.timings = {"prep": (t1 - t0) * 1000.0, "mediapipe": (t2 - t1) * 1000.0,
                         "post": (t3 - t2) * 1000.0}
         return states
+
+    def order_active(self, states: List[HandState], t: float) -> List[HandState]:
+        """Primary (cursor) hand first: the one in use. The other hand takes over only when it is
+        clearly more active (raised higher by ACTIVE_MARGIN, or pointing) for ACTIVE_SWITCH_S."""
+        if not states:
+            self._active, self._switch_since = None, None
+            return states
+        by = {st.handedness.lower(): st for st in states}
+        if self._active not in by:
+            ranked = sorted(states, key=lambda st: (-hand_activity(st), st.handedness.lower() != self.dominant))
+            self._active, self._switch_since = ranked[0].handedness.lower(), None
+        elif len(states) == 2:
+            other = next(st for st in states if st.handedness.lower() != self._active)
+            if hand_activity(other) - hand_activity(by[self._active]) > ACTIVE_MARGIN:
+                if self._switch_since is None:
+                    self._switch_since = t
+                elif t - self._switch_since >= ACTIVE_SWITCH_S:
+                    self._active, self._switch_since = other.handedness.lower(), None
+            else:
+                self._switch_since = None
+        return sorted(states, key=lambda st: st.handedness.lower() != self._active)
 
     def close(self) -> None:
         self._landmarker.close()
