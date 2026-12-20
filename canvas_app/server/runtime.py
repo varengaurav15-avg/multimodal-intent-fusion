@@ -299,6 +299,7 @@ class Runtime:
         self.web = WebTools(redact=make_redactor(self._private_names)) if self.opts.cloud else None
         if self.web is not None and self.opts.camera:
             self.web.warm_in_background()           # the live app only (tests run without a camera)
+            threading.Thread(target=self._weather_keeper, daemon=True, name="weather-keeper").start()
         specs = tool_specs(COMMANDS, list(PARTS)) + (web_tool_specs() if self.web else [])
         # self-learning (selflearn/): Nova's memory, misheard words, gesture clips and outcomes from use
         self._aspect = 4 / 3
@@ -350,6 +351,32 @@ class Runtime:
                 learn.on_event(type_, payload, time.perf_counter())
             except Exception:  # noqa: BLE001 - learning must never break the demo
                 log.exception("self-learning (event) failed")
+
+    DARK_MEAN = 4.0          # mean brightness (0-255) below this = no picture (shutter, camera key, blocked)
+    DARK_FOR_S = 3.0
+
+    def _check_dark(self, frame: Any, t: float) -> None:
+        """19 Dec: the camera opened but sent only black frames (MSI webcam key / shutter): every check said
+        "camera ok" and nothing worked. Now the start screen says so, and how to fix it."""
+        if int(t * 2) == getattr(self, "_dark_tick", None):
+            return                                   # twice a second is plenty
+        self._dark_tick = int(t * 2)
+        try:
+            mean = float(frame[::16, ::16].mean())
+        except Exception:  # noqa: BLE001
+            return
+        cam = self.preflight.get("camera", {})
+        if mean < self.DARK_MEAN:
+            if getattr(self, "_dark_since", None) is None:
+                self._dark_since = t
+            if t - self._dark_since >= self.DARK_FOR_S and cam.get("status") != "warn":
+                self._cam_ok_detail = cam.get("detail", "")
+                self._pf("camera", "warn", "picture is black: open the camera shutter, press the camera key "
+                                           "(Fn+F6 on MSI) or close other apps using the camera")
+        else:
+            self._dark_since = None
+            if cam.get("status") == "warn" and "black" in cam.get("detail", ""):
+                self._pf("camera", "ok", getattr(self, "_cam_ok_detail", "") or "picture back")
 
     def _pf(self, key: str, status: str, detail: str = "") -> None:
         self.preflight[key] = {"status": status, "detail": detail}
@@ -572,6 +599,7 @@ class Runtime:
                 continue
             frame, t, _ = pkt
             self._aspect = frame.shape[1] / max(1, frame.shape[0])
+            self._check_dark(frame, t)
             f_face = pool.submit(self.face.process, frame, t)
             f_canned = pool.submit(self.canned.process, frame, t) if canned_on else None
             hands = self.hands.process(frame, t)
@@ -1574,6 +1602,46 @@ class Runtime:
         return ("Failed: the user did not share their location (or it is not available). Ask which city they "
                 "are in; do not guess.")
 
+    WEATHER_REFRESH_S = 540.0     # the weather cache lives 15 min: refreshed every 9, never stale when asked
+
+    def weather_places(self) -> List[Tuple[str, Any, Any]]:
+        """Where the user is likely to ask about: the browser's location, the city Nova remembers for them,
+        NOVA_CITY. ("place", lat, lon) with either a name or coordinates."""
+        from canvas_app.assistant import quick
+        from canvas_app.assistant.free_cloud import user_env
+        out: List[Tuple[str, Any, Any]] = []
+        loc = self._location
+        if loc is not None and time.perf_counter() - loc[2] <= self.LOCATION_KEEP_S:
+            out.append(("", loc[0], loc[1]))
+        try:
+            city = quick.remembered_city(self.memory.facts(self.user.id, self.user.name))
+        except Exception:  # noqa: BLE001
+            city = ""
+        for c in (city, user_env("NOVA_CITY")):
+            if c and all(c.lower() != p.lower() for p, _, _ in out):
+                out.append((c, None, None))
+        return out
+
+    def _weather_keeper(self) -> None:
+        """Keeps the weather of the likely places fetched in the background (19 Dec: on a slow connection
+        a weather answer waited 3 s for the place and 6 s for the forecast). Asking then reads the cache."""
+        done: Dict[str, float] = {}
+        while not self._stop.is_set():
+            web = getattr(self, "web", None)
+            if web is not None:
+                for place, lat, lon in self.weather_places():
+                    key = place.lower() or f"{lat:.2f},{lon:.2f}"
+                    if time.monotonic() - done.get(key, -1e9) < self.WEATHER_REFRESH_S:
+                        continue
+                    try:
+                        w, _ = (web.weather_data(place, fresh=True) if place
+                                else web.weather_data(lat=lat, lon=lon, fresh=True))
+                        if w is not None:
+                            done[key] = time.monotonic()
+                    except Exception:  # noqa: BLE001 - offline: try again next round
+                        pass
+            self._stop.wait(20.0)
+
     def set_location(self, lat: Any = None, lon: Any = None, denied: bool = False) -> None:
         """From the UI: the browser's location (the user allowed it), or a refusal. Kept for this visit only."""
         try:
@@ -2299,6 +2367,11 @@ class Runtime:
                 and not (g is not None and GESTURE_TO_COMMAND.get(g.label) == dec.best.candidate.command)):
             # only the language model heard this order (no command word in the words): ask first
             dec.kind, dec.reason = "confirm", "only the language model heard a command: confirm"
+        if (dec.kind == "execute" and dec.best and s is not None and getattr(s, "rescued", False)
+                and self.engine.cfg.tier(dec.best.candidate.command)[0] == "high"
+                and not (g is not None and GESTURE_TO_COMMAND.get(g.label) == dec.best.candidate.command)):
+            # heard through room noise (Whisper unsure of its own words): a risky step is asked first
+            dec.kind, dec.reason = "confirm", "heard through noise: confirm"
 
         info = {"ref": ref_src, "t_ref": t_ref, "speech": s.text if s else None,
                 "gesture": {"label": g.label, "conf": round(g.conf, 3), "source": g.source} if g else None,

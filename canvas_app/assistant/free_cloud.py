@@ -103,7 +103,7 @@ def retry_after_s(text: str, header: str = "") -> float:
 
 MAX_TOKENS = 1024
 COOLDOWN_S = 60.0
-CONNECT_S, READ_S = 3.0, 15.0
+CONNECT_S, READ_S = 3.0, 8.0   # free models: a gap of 8 s = move on (19 Dec: 12 s lost on one request)
 
 
 def user_env(name: str) -> str:

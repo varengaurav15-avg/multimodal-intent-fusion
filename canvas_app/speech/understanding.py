@@ -49,6 +49,9 @@ FAST_MIN_ASR_CONF = 0.6
 # "undo", "next step", "inspect blade 7": every word is a command, part or number word. Whisper's word
 # confidence on such short commands is often only 0.4-0.5 in a noisy room (11 Dec log: "Undo. Undo." 0.44)
 PURE_COMMAND_MIN_ASR_CONF = 0.4
+# "Hey Nova, remove EGT probe 2": the name + a pure command is strong evidence on its own; Whisper's word
+# confidence on short called commands is often low (19 Dec: 0.24 sent it to the agent, 21 s, nothing done)
+CALLED_PURE_MIN_ASR_CONF = 0.15
 # The LLM alone (no command word or phrase, and no part named in the text) may not turn a long sentence
 # into a command:
 # room chatter ("After conversation. If you do have a conversation, there is a new number.") was read as
@@ -163,6 +166,7 @@ class SpeechInterpretation:
     words: List[Word] = field(default_factory=list)
     llm_error: str = ""
     keyword_backed: bool = False                  # a command word/phrase in the text supports the command
+    rescued: bool = False                         # heard through noise (low ASR confidence, kept as a plain order)
     t_start: float = 0.0                          # when the utterance started / ended (perf_counter; 0 = unknown,
     t_end: float = 0.0                            # e.g. typed text)
 
@@ -281,14 +285,15 @@ class SpeechUnderstanding:
         return None
 
     def keywords_complete(self, toks: List[str], kw_cmd: Optional[str], kw_tgt: Optional[Dict[str, float]],
-                          d_time: Optional[float], asr_conf: float) -> bool:
+                          d_time: Optional[float], asr_conf: float, called: bool = False) -> bool:
         """True when the keyword parser already has the whole answer, so the LLM adds only delay.
 
         Plain commands ("inspect blade 7", "mark this", "next step") qualify. Anything the LLM is
         needed for does not: negation or correction ("don't remove, inspect it"), questions, two
         commands, an unclear or missing part, long free phrasing, or poorly heard audio.
         """
-        min_conf = PURE_COMMAND_MIN_ASR_CONF if self.pure_command(toks) else FAST_MIN_ASR_CONF
+        pure = self.pure_command(toks)
+        min_conf = (CALLED_PURE_MIN_ASR_CONF if called else PURE_COMMAND_MIN_ASR_CONF) if pure else FAST_MIN_ASR_CONF
         if kw_cmd is None or asr_conf < min_conf or len(toks) > FAST_MAX_WORDS:
             return False
         if set(toks) & (NEGATIONS | QUESTION_WORDS | LATER_WORDS) or len(self.parser.all_commands(toks)) != 1:
@@ -391,7 +396,11 @@ class SpeechUnderstanding:
             # LLM first only to learn that it is a question cost ~1.4 s before the answer could start
             kw.source, kw.understanding_conf = "keywords-fast", 0.9
             return kw
-        if self.keywords_complete(toks, kw_cmd, kw_tgt, d_time, tr.confidence):
+        called = len(toks) < len(normalise_text(text))          # "Hey Nova, ..." was stripped off
+        # rescued from noise (SpeechService._rescue): only plain orders are, and Whisper's word scores were the
+        # unreliable part, not the words (19 Dec log: "Next step." 0.005 at 18 dB above the room)
+        fast_conf = max(tr.confidence, FAST_MIN_ASR_CONF) if getattr(tr, "rescued", False) else tr.confidence
+        if self.keywords_complete(toks, kw_cmd, kw_tgt, d_time, fast_conf, called=called):
             # also while a question is open: "now replace EGT probe 2" answering "which part?" went to
             # the LLM (2.6 s), came back as a "choice" without the part, and the question expired (12 Dec)
             kw.source, kw.understanding_conf = "keywords-fast", 0.9   # LLM skipped: ~0.3 s instead of 1.2-2.5 s

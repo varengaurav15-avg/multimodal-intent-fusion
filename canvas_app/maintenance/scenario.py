@@ -24,7 +24,7 @@ N_BLADES, N_BOLTS, N_EGT, N_CONNECTORS = 18, 12, 4, 6
 COMMANDS: List[CommandSpec] = [
     CommandSpec("inspect", description="look closely at a part, show its details and live sensor data",
                 synonyms=("check", "look at", "show me", "examine", "zoom in on", "what about", "focus on",
-                          "go to", "open", "select", "pick", "find", "show")),
+                          "go to", "take me to", "open", "select", "pick", "find", "show")),
     CommandSpec("remove", description="remove / take out a part", confirm_if_gesture_only=True,
                 synonyms=("take out", "get rid of", "delete", "bin", "detach", "pull out", "take off")),
     CommandSpec("replace", description="install a new part in place of this one",

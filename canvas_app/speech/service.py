@@ -15,7 +15,7 @@ import time
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 from canvas_app.fusion.types import CommandSpec, Target
-from canvas_app.speech.asr import Transcript, WhisperASR, hallucination_reason
+from canvas_app.speech.asr import Transcript, WhisperASR, collapse_repeats, hallucination_reason
 from canvas_app.speech.audio import AudioHub, NoiseMeter, Utterance, UtteranceSegmenter, normalise_level
 from canvas_app.speech.grammar import GrammarRecognizer
 from canvas_app.speech.llm import LocalLLM
@@ -256,6 +256,9 @@ class SpeechService:
             # "Hey Nova" said clearly but with unsure words (the name, an accent): 12 Dec log, 5 calls in a
             # row were dropped as low confidence (0.10-0.34) at -26..-30 dB and the user got no answer
             dropped = None
+        whisper_conf = tr_w.confidence if tr_w else None
+        if dropped and self._rescue(tr_w, utt, dropped):
+            dropped = None
         # Vosk is only the fallback for when Whisper is not running. When Whisper heard the audio and
         # judged it noise (or heard nothing), Vosk's fixed command grammar forces the same noise or
         # side conversation into command words: live, 82 of 152 utterances took that path and gave
@@ -292,7 +295,8 @@ class SpeechService:
         self.transcripts.put({"lips": None if lips is None else round(lips, 3),"t": utt.t_end, "whisper": tr_w.text if tr_w else None,
                               "vosk": tr_v.text if tr_v else None, "used": tr.model if tr else None,
                               "asr_ms": round(timed.latency_ms, 1) if timed else 0.0,
-                              "whisper_conf": round(tr_w.confidence, 3) if tr_w else None, "dropped": dropped,
+                              "whisper_conf": round(whisper_conf, 3) if whisper_conf is not None else None,
+                              "dropped": dropped, "rescued": bool(tr_w and tr_w.rescued),
                               # for tuning the microphone: how loud the user was, and for how long
                               "peak_db": round(utt.peak_db, 1), "floor_db": round(self.meter.floor_db, 1),
                               "dur_s": round(utt.t_end - utt.t_start, 2), "live": live_heard,
@@ -301,6 +305,7 @@ class SpeechService:
             return SpeechInterpretation(text="", intent="empty")
         interp = self.understanding.interpret(tr, self.targets_fn(), self.context_fn(), self.pending_fn(),
                                               use_llm=self.use_llm_for_commands, agent=self._agent_route(tr))
+        interp.rescued = bool(getattr(tr, "rescued", False))
         return interp
 
     def _sounds_like_order(self, text: str) -> bool:
@@ -339,7 +344,51 @@ class SpeechService:
         return (dropped.startswith("low confidence") and tr.confidence >= self.CALL_MIN_CONF
                 and utt.peak_db >= self.CALL_MIN_PEAK_DB and wake_word_in(canonical_call(tr.text, name), name))
 
-    WAKE_FOLLOW_S = 8.0                         # after a bare "Hey Nova", how long the request may take to start
+    # Noisy room (19 Dec logs, ~650 utterances, mostly other people): the user's own short orders were
+    # heard RIGHT but dropped: "Undo." 0.06, "Next step." 0.005 at 18 dB above the room, "EGT probe 3."
+    # 0.004, "Show me the booster." 0.03 (word confidence collapses on short words in babble), and
+    # "Undo. Undo. Undo. ..." / "Next step. Next step. ..." as repetition loops. Such speech is kept when
+    # it is loud and its words are one plain order; whether it is acted on is still decided by the
+    # wake-word / look-to-talk gate, and a rescued risky (HIGH-tier) order is confirmed first (runtime).
+    RESCUE_MIN_PEAK_DB = -44.0                 # the user speaks at about -20..-40 dB peak on this laptop
+    RESCUE_MIN_SNR_DB = 8.0                    # and clearly above the room's noise floor
+
+    def _rescue(self, tr: Optional[Transcript], utt: Utterance, dropped: str) -> bool:
+        """Keep a transcript the hallucination filter flagged (low word confidence, or a repetition loop of
+        one phrase) when it is loud and is one plain order, optionally after "Hey Nova"."""
+        if tr is None or not tr.text or not (dropped.startswith("low confidence") or dropped == "repetition loop"):
+            return False
+        if utt.peak_db < self.RESCUE_MIN_PEAK_DB or utt.peak_db - self.meter.floor_db < self.RESCUE_MIN_SNR_DB:
+            return False
+        text = tr.text
+        if dropped == "repetition loop":
+            text = collapse_repeats(text)
+            if not text:
+                return False
+        if getattr(self, "listen_gate_fn", None) is None:
+            # always-listening mode has no wake-word gate behind this: the person in front must be talking
+            fn = getattr(self, "speaker_activity_fn", None)
+            try:
+                lips = fn(utt.t_start, utt.t_end) if fn is not None else None
+            except Exception:  # noqa: BLE001
+                lips = None
+            if lips is None or lips < LIPS_MIN_ACTIVITY:
+                return False
+        try:
+            from canvas_app.speech.live import canonical_call
+            from canvas_app.speech.understanding import normalise_text, strip_call
+            name = getattr(self, "wake_name", "nova")
+            order = " ".join(strip_call(normalise_text(canonical_call(text, name)), name))
+            if not self.understanding.plain_order(order, self.targets_fn() if self.targets_fn else ()):
+                return False
+        except Exception:  # noqa: BLE001 - a failed check keeps the drop
+            return False
+        tr.text, tr.rescued = text, True
+        self.rescued = getattr(self, "rescued", 0) + 1
+        self.status["rescued"] = str(self.rescued)
+        return True
+
+    WAKE_FOLLOW_S = 8.0                        # after a bare "Hey Nova", how long the request may take to start
 
     def _called(self, tr: Transcript, utt: Utterance) -> bool:
         """Was this speech addressed to the assistant by name: the name in it, or right after a call

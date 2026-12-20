@@ -22,7 +22,7 @@ imported below. Read it before starting any task.
 
 ## Commands (Windows, from the repo root)
 ```
-.venv\Scripts\python -m pytest -q tests                  # all tests (341)
+.venv\Scripts\python -m pytest -q tests                  # all tests (352)
 .venv\Scripts\python -m canvas_app.core.db                # what's in data/app.db (SQLite)
 .venv\Scripts\python -m canvas_app.learning.benchmark     # ONNX parity + CPU latency of the 4 models
 .venv\Scripts\python -m canvas_app.server.app             # live system on http://127.0.0.1:8765

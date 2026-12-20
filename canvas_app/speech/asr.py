@@ -7,6 +7,7 @@ where the hand pointed at that moment.
 from __future__ import annotations
 
 import os
+import re
 import sys
 import time
 from dataclasses import dataclass, field
@@ -51,6 +52,8 @@ class Transcript:
     no_speech_prob: float = 0.0
     latency_ms: float = 0.0
     model: str = ""
+    # kept although the hallucination filter flagged it: a loud, plain command (see SpeechService._rescue)
+    rescued: bool = False
 
 
 # Whisper's typical output on room noise / breathing (seen live: "you", "uh", "the there").
@@ -78,6 +81,22 @@ def hallucination_reason(tr: "Transcript") -> Optional[str]:
     toks = norm.split()
     if len(toks) >= 6 and len(set(toks)) / len(toks) <= 0.35:      # "the there the there the there ..."
         return "repetition loop"
+    return None
+
+
+def collapse_repeats(text: str, max_unit: int = 6) -> Optional[str]:
+    """'Undo. Undo. Undo. Undo...' -> 'Undo': the phrase a repetition loop repeats, when the whole text is
+    that phrase said again and again (the last copy may be cut off). In a noisy room Whisper loops on a
+    short command the user said once or twice (19 Dec log: "Next step. Next step. Next step..." dropped
+    as a repetition loop). None if the text is not one phrase repeated at least twice."""
+    words = re.findall(r"[A-Za-z0-9']+", text)
+    toks = [w.lower() for w in words]
+    while toks and toks[-1] in ("thank", "thanks", "you", "bye"):     # "... Next step. Thank you." (19 Dec)
+        toks.pop()
+    for p in range(1, min(max_unit, len(toks) // 2) + 1):
+        unit = toks[:p]
+        if all(toks[i] == unit[i % p] for i in range(len(toks))):
+            return " ".join(words[:p])
     return None
 
 

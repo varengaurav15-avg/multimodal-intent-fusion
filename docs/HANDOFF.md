@@ -220,7 +220,7 @@ ablation tags, intent-gate trainer (logistic regression → ONNX, threshold for 
 held-out people; hard safety rules stay on top), weight-network trainer (numpy, starts at rule weights, saved
 only if better on held-out people), FastAPI server, `run_server.bat`, `tools\pretrain.bat`, `tools\train_all.bat`.
 
-Tests: 341 total, all pass (17 Dec). Benchmark BENCH_EXIT=0 (ONNX CPU ms: cnn 0.20, gru 0.30,
+Tests: 352 total, all pass (19 Dec). Benchmark BENCH_EXIT=0 (ONNX CPU ms: cnn 0.20, gru 0.30,
 transformer 0.24, stgcn 1.44).
 
 **First live run (9 Dec, camera + mic + Whisper on cuda + qwen3.5:4b):** all pre-flight items ok except
@@ -660,6 +660,17 @@ always listen"; "it can't tell titan from tighten"; "still hard to get the curso
   0 accidental grabs in 65 min of non-gesture activity (both hands in view only 6% of that time). (9) Deployment:
   `docs/DEPLOY.md`, `tools\start_kiosk.bat` (server minimised + Edge app window full screen),
   `tools\install_autostart.bat` / `uninstall_autostart.bat`; `run_server.bat` honours `NO_BROWSER=1`.
+- **Noisy room (19 Dec, Varun: "the room is noisy, make Nova listen better").** Two sessions that morning, ~650
+  utterances, mostly other people: 392 dropped as low confidence and 43 as repetition loops, among them the user's
+  own orders heard RIGHT ("Undo." 0.06, "Next step." 0.005 at 18 dB above the room, "Show me the booster." 0.03;
+  "Undo. Undo. Undo. ..." loops). Whisper's word confidence collapses on short words in babble. Now
+  (`service._rescue`) a flagged transcript is kept when it is loud (peak >= -44 dB and >= 8 dB above the floor) and
+  its words are one plain order, optionally after "Hey Nova"; a loop of one phrase is collapsed to it
+  (`asr.collapse_repeats`, a trailing "Thank you." ignored). The wake-word / look-to-talk gate still decides
+  whether it is acted on (always-listening: only with the lips moving); a rescued plain order takes the keyword
+  fast path; a rescued HIGH-tier order is confirmed first (decision reason "heard through noise: confirm").
+  Replay of the 436 flagged utterances: 22 rescued, all the user's orders, no chatter. `asr` events carry
+  `rescued`. "take me to" = inspect. A headset mic is still the biggest single gain in a loud room.
 - **Live test 18 Dec 17:59 (on battery, ~8 fps): "the grab isn't read as well as the others, Nova not responsive".**
   Log: twice "Hey Nova" then the request was dropped by the lip check ("lips still 0.021/0.022", -31 dB, Whisper
   conf 0.55-0.85): Nova looked dead. The lip check no longer applies to speech addressed to Nova (the name in

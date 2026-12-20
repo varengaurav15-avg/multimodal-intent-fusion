@@ -333,8 +333,29 @@ class BrainLLM:
     def _plain(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         return [{k: v for k, v in m.items() if k != "raw"} for m in messages]
 
-    def _run(self, cloud_call: Callable[[], Iterator[Any]], local_call: Callable[[Any], Iterator[Any]]
-             ) -> Iterator[Any]:
+    supports_prefer_local = True
+
+    def _run(self, cloud_call: Callable[[], Iterator[Any]], local_call: Callable[[Any], Iterator[Any]],
+             prefer_local: bool = False) -> Iterator[Any]:
+        if prefer_local:
+            # job requests (the full ~4k-token prompt): the local model answers in ~1-2 s and needs no
+            # internet; a free cloud model took 4-12 s to a first word on that prompt (19 Dec, live: 12 s,
+            # then a timeout, then the answer's time ran out). The cloud is the fallback here.
+            local = self.local_fn()
+            if local is not None and getattr(local, "ready", False):
+                it = local_call(local)
+                try:
+                    first = next(it)
+                except StopIteration:
+                    self.last_source = "local"
+                    return
+                except Exception:  # noqa: BLE001 - the local model failed before answering: try the cloud
+                    pass
+                else:
+                    self.last_source = "local"
+                    yield first
+                    yield from it
+                    return
         if self.using_cloud:
             it = cloud_call()
             try:
@@ -353,12 +374,14 @@ class BrainLLM:
         yield from local_call(self._local())
 
     def stream_tools(self, messages: List[Dict[str, Any]], tools: List[Dict[str, Any]], **kw: Any):
+        prefer_local = bool(kw.pop("prefer_local", False))
         return self._run(lambda: self.cloud.stream_tools(messages, tools),          # type: ignore[union-attr]
-                         lambda local: local.stream_tools(self._plain(messages), tools, **kw))
+                         lambda local: local.stream_tools(self._plain(messages), tools, **kw), prefer_local)
 
     def stream(self, messages: List[Dict[str, Any]], **kw: Any):
+        prefer_local = bool(kw.pop("prefer_local", False))
         return self._run(lambda: self.cloud.stream(messages),                       # type: ignore[union-attr]
-                         lambda local: local.stream(self._plain(messages), **kw))
+                         lambda local: local.stream(self._plain(messages), **kw), prefer_local)
 
 
 def reason(exc: BaseException) -> str:

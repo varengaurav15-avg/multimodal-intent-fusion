@@ -34,7 +34,7 @@ from canvas_app.assistant.free_cloud import retry_after_s, user_env
 log = logging.getLogger(__name__)
 
 CONNECT_S, READ_S = 3.0, 8.0
-CACHE_S = 600.0                       # 10 min: same question, same answer, no extra quota
+CACHE_S = 900.0                       # 15 min: same question, same answer, no extra quota (kept warm, see runtime)
 UA = "NovaMaintenanceAssistant/1.0 (python-httpx)"
 GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
 TAVILY_URL = "https://api.tavily.com/search"
@@ -199,7 +199,7 @@ class WebTools:
 
     # ------------------------------------------------------------------ tools
     def weather_data(self, place: str = "", lat: Any = None, lon: Any = None,
-                     label: str = "your location") -> Tuple[Optional[Dict[str, Any]], str]:
+                     label: str = "your location", fresh: bool = False) -> Tuple[Optional[Dict[str, Any]], str]:
         """({"place", "geo", "data"}, "") or (None, "Failed: ..."). Coordinates (the browser's location) or
         a place name; cached 10 min. Used by the weather tool and by the quick answer (quick.py)."""
         if lat is not None and lon is not None:
@@ -214,7 +214,7 @@ class WebTools:
             key, geo = "w:" + place.lower(), None
         with self._lock:
             hit = self._data.get(key)
-        if hit and time.monotonic() - hit[0] < CACHE_S:
+        if hit and not fresh and time.monotonic() - hit[0] < CACHE_S:
             return hit[1], ""
         try:
             c = self._client()

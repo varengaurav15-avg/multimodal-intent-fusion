@@ -299,7 +299,9 @@ class Assistant:
         said_norm: set = set()             # sentences already spoken in this answer (never twice)
         for _ in range(MAX_TOOL_ROUNDS + 1):
             buf, emitted, calls, raw = "", 0, [], None
-            it = llm.stream_tools(msgs, tools, temperature=0.0)   # same request, same actions
+            # job requests: the local model first (fast, offline); general questions: the cloud first
+            extra = {"prefer_local": True} if (not general and getattr(llm, "supports_prefer_local", False)) else {}
+            it = llm.stream_tools(msgs, tools, temperature=0.0, **extra)   # same request, same actions
             try:
                 for item in it:
                     if gen != self._gen:
